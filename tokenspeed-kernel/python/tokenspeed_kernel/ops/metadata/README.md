@@ -20,8 +20,10 @@ that defers decode state raises a row whose state it could not complete to
 device from the span each row uploads: null holes (0) before it, its entries,
 and -1 padding after. A sliding-window row at a long context is mostly holes,
 so the bridge uploads spans instead of whole rows. CUDA runs the Triton kernel,
-whose programs stride over a row's tiles; other devices run the same fill in
-tensor ops. The reference is `torch_expand_block_table_rows` in
+whose programs stride over a row's tiles. NPU dispatches contiguous buffers
+through `metadata / expand_block_table_rows` with the dense int32 `rows`
+signature. A plugin can fill the destination in place on the current stream.
+The default NPU implementation uses tensor operations. The reference is `torch_expand_block_table_rows` in
 `numerics/torch/metadata.py`.
 
 # Last accepted rows

@@ -30,6 +30,10 @@ from __future__ import annotations
 
 import torch
 from tokenspeed_kernel._triton import tl, triton
+from tokenspeed_kernel.platform import CapabilityRequirement
+from tokenspeed_kernel.registry import Priority, register_kernel
+from tokenspeed_kernel.selection import select_kernel
+from tokenspeed_kernel.signature import dense_tensor_format, format_signature
 
 __all__ = ["BLOCK_TABLE_ROW_FIELDS", "expand_block_table_rows"]
 
@@ -37,6 +41,7 @@ __all__ = ["BLOCK_TABLE_ROW_FIELDS", "expand_block_table_rows"]
 #: its span ``[start, end)`` and where the span's entries start in ``values``.
 BLOCK_TABLE_ROW_FIELDS = 5
 _BLOCK = 1024
+_ROW_SIGNATURE = format_signature(rows=dense_tensor_format(torch.int32))
 
 
 @triton.jit(do_not_specialize_on_alignment=["Values"])
@@ -58,6 +63,15 @@ def _expand_block_table_rows_kernel(Rows, Values, Out, BLOCK: tl.constexpr):
         tl.store(out + col, tl.where(col < end, value, -1), col < width)
 
 
+@register_kernel(
+    "metadata",
+    "expand_block_table_rows",
+    name="torch_npu_expand_block_table_rows",
+    solution="torch_npu",
+    capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+    signatures={_ROW_SIGNATURE},
+    priority=Priority.PORTABLE,
+)
 def _expand_block_table_rows_torch(
     rows: torch.Tensor, values: torch.Tensor, out: torch.Tensor
 ) -> None:
@@ -114,9 +128,10 @@ def expand_block_table_rows(
         raise ValueError("block tables beyond 2**31 entries need int64 row fields")
     if not rows.shape[0] or not out.numel():
         return
-    # Use the Torch fallback on Ascend for ragged-table correctness.
-    # test/npu/test_block_table_rows.py covers alignment and long masked prefixes.
-    # This costs multiple launches and table-sized temporaries per upload.
+    if out.device.type == "npu" and values.is_contiguous():
+        kernel = select_kernel("metadata", "expand_block_table_rows", _ROW_SIGNATURE)
+        kernel(rows, values, out)
+        return
     if not out.is_cuda:
         _expand_block_table_rows_torch(rows, values, out)
         return

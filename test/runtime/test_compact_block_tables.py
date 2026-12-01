@@ -182,6 +182,13 @@ def test_device_packing_keeps_absolute_rows_and_host_mirror(device_type):
     )
     _assert_packed_matches_absolute(op, result)
 
+    op = _decode_op(stop_token=16)
+    packed = packed_block_tables_from_forward_op(op, device_type, host_tables=False)
+    assert not packed.tables_cpu
+    assert len({t.untyped_storage().data_ptr() for t in packed.tables.values()}) == 1
+    for group, expected in op.block_tables_arrays().items():
+        np.testing.assert_array_equal(packed.tables[group].cpu().numpy(), expected)
+
 
 def test_decode_window_compacts_long_reclaimed_prefix():
     from tokenspeed.runtime.engine.scheduler_utils import (
