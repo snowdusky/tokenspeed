@@ -30,6 +30,13 @@ def prepare_int8_linear(
     """Prepare [N,K] INT8 weights and [N,1] scales for Ascend matmul."""
     if not current_platform().is_npu:
         raise NotImplementedError("Dynamic INT8 linear currently requires Ascend")
-    from tokenspeed_kernel_npu.ops.gemm import PreparedInt8Linear
+    from tokenspeed_kernel.thirdparty.uni_ops.gemm import PreparedInt8Linear
 
     return PreparedInt8Linear(weight, weight_scale, output_dtype=output_dtype)
+
+
+def prepare_weight_nz(weight: torch.Tensor, *, transpose: bool) -> torch.Tensor:
+    """Prepare NPU NZ storage through the configured uni-ops provider."""
+    from tokenspeed_kernel.thirdparty.uni_ops.gemm import prepare_weight_nz as prepare
+
+    return prepare(weight, transpose=transpose)

@@ -2781,8 +2781,7 @@ import tokenspeed_kernel.ops.attention.dsa.flashinfer_prims  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.triton  # noqa: E402,F401
 import tokenspeed_kernel.ops.attention.dsa.gluon  # noqa: E402,F401
 
-if current_platform().is_npu:
-    import tokenspeed_kernel.ops.attention.dsa.ascend  # noqa: E402,F401
+# Ascend model plugins register their uni-ops implementations.
 
 # isort: on
 

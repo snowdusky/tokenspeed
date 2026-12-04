@@ -1193,8 +1193,7 @@ def moe_sigmoid_bias_topk_routing(
 
 logger = logging.getLogger(__name__)
 
-if current_platform().is_npu:
-    import tokenspeed_kernel.ops.moe.ascend  # noqa: F401
+# Ascend model plugins register their uni-ops implementations.
 
 
 def _assert_indices_in_range(

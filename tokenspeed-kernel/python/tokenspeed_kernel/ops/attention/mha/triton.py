@@ -32,7 +32,6 @@ from tokenspeed_kernel.ops.attention.mha._triton.qkv_rotary import *  # noqa: F4
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
-    current_platform,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -233,73 +232,3 @@ def triton_mha_decode_with_kvcache(
 )
 def triton_mha_decode_with_kvcache_gfx120x(*args, **kwargs):
     return triton_mha_decode_with_kvcache(*args, **kwargs)
-
-
-if current_platform().is_npu:
-    from tokenspeed_kernel_npu.ops.mha import (
-        mha_decode_with_kvcache as _mha_decode_with_kvcache,
-    )
-    from tokenspeed_kernel_npu.ops.mha import (
-        mha_extend_with_kvcache as _mha_extend_with_kvcache,
-    )
-    from tokenspeed_kernel_npu.ops.mha import mha_prefill as _mha_prefill
-
-    _NPU_CAPABILITY = CapabilityRequirement(vendors=frozenset({"ascend"}))
-    _NPU_OPTIONS = {
-        "logit_cap": frozenset({False}),
-        "return_lse": frozenset({False}),
-        "sinks": frozenset({False}),
-        "skip_softmax": frozenset({False}),
-        "sliding_window": frozenset({False}),
-    }
-
-    @register_kernel(
-        "attention",
-        "mha_prefill",
-        name="torch_npu_mha_prefill",
-        solution="torch_npu",
-        capability=_NPU_CAPABILITY,
-        signatures=format_signatures(("q", "k", "v"), "dense", _PORTABLE_DTYPES),
-        priority=Priority.PERFORMANT,
-        traits=_NPU_OPTIONS,
-    )
-    def torch_npu_mha_prefill(**kwargs):
-        return _mha_prefill(**kwargs)
-
-    @register_kernel(
-        "attention",
-        "mha_extend_with_kvcache",
-        name="torch_npu_mha_extend_with_kvcache",
-        solution="torch_npu",
-        capability=_NPU_CAPABILITY,
-        signatures=format_signatures(
-            ("q", "k_cache", "v_cache"), "dense", _PORTABLE_DTYPES
-        ),
-        priority=Priority.PERFORMANT,
-        traits={
-            **_NPU_OPTIONS,
-            "page_size": frozenset({64, 128}),
-            "is_causal": frozenset({False, True}),
-        },
-    )
-    def torch_npu_mha_extend_with_kvcache(**kwargs):
-        return _mha_extend_with_kvcache(**kwargs)
-
-    @register_kernel(
-        "attention",
-        "mha_decode_with_kvcache",
-        name="torch_npu_mha_decode_with_kvcache",
-        solution="torch_npu",
-        capability=_NPU_CAPABILITY,
-        signatures=format_signatures(
-            ("q", "k_cache", "v_cache"), "dense", _PORTABLE_DTYPES
-        ),
-        priority=Priority.PERFORMANT,
-        traits={
-            **_NPU_OPTIONS,
-            "q_len": frozenset({1}),
-            "page_size": frozenset({64, 128}),
-        },
-    )
-    def torch_npu_mha_decode_with_kvcache(**kwargs):
-        return _mha_decode_with_kvcache(**kwargs)

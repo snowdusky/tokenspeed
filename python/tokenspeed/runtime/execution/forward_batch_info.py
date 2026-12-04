@@ -91,6 +91,15 @@ def compute_position_triton(
     extend_seq_lens_sum,
     out: torch.Tensor | None = None,
 ):
+    if extend_seq_lens.device.type == "npu":
+        from uni_ops.ops.ds_v41.execution_metadata import (
+            compute_position_triton as npu_compute_position,
+        )
+
+        return npu_compute_position(
+            extend_prefix_lens, extend_seq_lens, extend_seq_lens_sum, out
+        )
+
     batch_size = extend_seq_lens.shape[0]
     if out is None:
         positions = torch.empty(

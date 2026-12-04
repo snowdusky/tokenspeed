@@ -34,7 +34,12 @@ import torch
 _IS_NPU = hasattr(torch, "npu") and torch.npu.is_available()
 
 if _IS_NPU:
-    from tokenspeed_kernel_npu._triton import libdevice, proton, tl, triton
+    from tokenspeed_kernel.thirdparty.triton_ascend._triton import (
+        libdevice,
+        proton,
+        tl,
+        triton,
+    )
 
     # Gluon and tensor descriptors belong to the CUDA/ROCm vendor package.
     # Keep GPU registrations importable without requiring that package.

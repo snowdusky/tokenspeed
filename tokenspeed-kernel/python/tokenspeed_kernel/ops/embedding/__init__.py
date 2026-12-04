@@ -413,7 +413,7 @@ __all__ = [
 ]
 
 
-import tokenspeed_kernel.ops.embedding.ascend  # noqa: E402,F401
+# Ascend model plugins register their uni-ops implementations.
 
 # Backend registration (side-effect imports).
 import tokenspeed_kernel.ops.embedding.cuda  # noqa: E402,F401

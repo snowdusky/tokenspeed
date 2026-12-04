@@ -363,6 +363,28 @@ def prepare_ngram_inputs(
     ``total`` are dead padding. Uniform positive request length selects direct
     indexing; zero selects ragged indexing. All modes use this same operation.
     """
+    if ids.device.type == "npu":
+        from uni_ops.ops.ds_v41.ngram import prepare
+
+        return prepare(
+            snapshots,
+            positions,
+            reset,
+            slots,
+            cache_lengths,
+            request_ends,
+            tail,
+            needs_seed,
+            ids,
+            previous,
+            token_mask,
+            prefix,
+            hashes,
+            total,
+            vocab_size,
+            uniform_length,
+            hash_params,
+        )
     bs = slots.numel()
     if not ids.is_cuda:
         seed = reset.bool() | needs_seed[slots]
@@ -527,6 +549,23 @@ def commit_ngram_inputs(
     prefix. Padding writes nothing. Preparation's ``prefix``/``previous``/mask
     must remain alive through commit, including after embedding IDs are clamped.
     """
+    if ids.device.type == "npu":
+        from uni_ops.ops.ds_v41.ngram import commit
+
+        return commit(
+            slots,
+            lengths,
+            accepted,
+            ids,
+            previous,
+            token_mask,
+            prefix,
+            tail,
+            needs_seed,
+            cache_lengths,
+            num_extends,
+            padding_slot,
+        )
     bs = slots.numel()
     if not ids.is_cuda:
         rows = torch.arange(bs, device=slots.device)

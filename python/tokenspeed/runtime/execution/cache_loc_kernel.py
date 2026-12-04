@@ -185,6 +185,19 @@ def fused_decode_input_prep(
     seq_lens, reading `valid_cache_lengths[pool_idx]` directly so the
     per-iter indexSelect + add are gone too.
     """
+    if req_pool_indices.device.type == "npu":
+        from uni_ops.ops.ds_v41.execution_metadata import (
+            fused_decode_input_prep as npu_decode_input_prep,
+        )
+
+        return npu_decode_input_prep(
+            positions_ptr,
+            seq_lens_out_ptr,
+            req_pool_indices,
+            valid_cache_lengths,
+            uniform_input_length,
+        )
+
     batch_size = req_pool_indices.shape[0]
     BLOCK_SIZE = 128
     grid = (batch_size,)
