@@ -24,6 +24,9 @@ from tokenspeed_kernel.ops.attention.mha._triton.context import *  # noqa: F403
 from tokenspeed_kernel.ops.attention.mha._triton.decode import (
     _triton_mha_decode_with_kvcache_impl,
 )
+from tokenspeed_kernel.ops.attention.mha._triton.invariant_decode import (
+    triton_invariant_mha_decode_with_kvcache_impl,
+)
 from tokenspeed_kernel.ops.attention.mha._triton.prefill import (
     _triton_mha_extend_with_kvcache_impl,
     _triton_mha_prefill_impl,
@@ -32,7 +35,6 @@ from tokenspeed_kernel.ops.attention.mha._triton.qkv_rotary import *  # noqa: F4
 from tokenspeed_kernel.platform import (
     ArchVersion,
     CapabilityRequirement,
-    current_platform,
 )
 from tokenspeed_kernel.registry import Priority, register_kernel
 from tokenspeed_kernel.signature import format_signatures
@@ -235,71 +237,62 @@ def triton_mha_decode_with_kvcache_gfx120x(*args, **kwargs):
     return triton_mha_decode_with_kvcache(*args, **kwargs)
 
 
-if current_platform().is_npu:
-    from tokenspeed_kernel_npu.ops.mha import (
-        mha_decode_with_kvcache as _mha_decode_with_kvcache,
-    )
-    from tokenspeed_kernel_npu.ops.mha import (
-        mha_extend_with_kvcache as _mha_extend_with_kvcache,
-    )
-    from tokenspeed_kernel_npu.ops.mha import mha_prefill as _mha_prefill
-
-    _NPU_CAPABILITY = CapabilityRequirement(vendors=frozenset({"ascend"}))
-    _NPU_OPTIONS = {
+@register_kernel(
+    "attention",
+    "mha_decode_with_kvcache",
+    name="triton_invariant_mha_decode_with_kvcache",
+    solution="triton",
+    capability=_PORTABLE_CAPABILITY,
+    signatures=format_signatures(
+        ("q", "k_cache", "v_cache"), "dense", _PORTABLE_DTYPES
+    ),
+    # Selected only by a caller that requires batch_invariant.
+    priority=Priority.REFERENCE,
+    features={"batch_invariant"},
+    traits={
         "logit_cap": frozenset({False}),
-        "return_lse": frozenset({False}),
-        "sinks": frozenset({False}),
-        "skip_softmax": frozenset({False}),
-        "sliding_window": frozenset({False}),
-    }
-
-    @register_kernel(
-        "attention",
-        "mha_prefill",
-        name="torch_npu_mha_prefill",
-        solution="torch_npu",
-        capability=_NPU_CAPABILITY,
-        signatures=format_signatures(("q", "k", "v"), "dense", _PORTABLE_DTYPES),
-        priority=Priority.PERFORMANT,
-        traits=_NPU_OPTIONS,
+        "return_lse": frozenset({False, True}),
+        "sinks": frozenset({False, True}),
+        "sliding_window": frozenset({False, True}),
+        "window_sink": frozenset({False, True}),
+    },
+)
+def triton_invariant_mha_decode_with_kvcache(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    page_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    max_seqlen_k: int,
+    max_seqlen_q: int = 1,
+    window_left: int = -1,
+    window_sink: int = 0,
+    logit_cap: float = 0.0,
+    sinks: torch.Tensor | None = None,
+    return_lse: bool = False,
+    softmax_scale: float | None = None,
+    q_scale: torch.Tensor | None = None,
+    k_scale: torch.Tensor | None = None,
+    v_scale: torch.Tensor | None = None,
+    enable_pdl: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """MHA decode whose rows do not depend on the batch (``_triton/invariant_decode.py``)."""
+    del enable_pdl
+    if logit_cap != 0.0 or any(x is not None for x in (q_scale, k_scale, v_scale)):
+        raise ValueError(
+            "the batch-invariant MHA decode takes no logit cap or q/k/v scales"
+        )
+    return triton_invariant_mha_decode_with_kvcache_impl(
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        max_seqlen_k=max_seqlen_k,
+        max_seqlen_q=max_seqlen_q,
+        window_left=window_left,
+        window_sink=window_sink,
+        sinks=sinks,
+        return_lse=return_lse,
+        softmax_scale=softmax_scale,
     )
-    def torch_npu_mha_prefill(**kwargs):
-        return _mha_prefill(**kwargs)
-
-    @register_kernel(
-        "attention",
-        "mha_extend_with_kvcache",
-        name="torch_npu_mha_extend_with_kvcache",
-        solution="torch_npu",
-        capability=_NPU_CAPABILITY,
-        signatures=format_signatures(
-            ("q", "k_cache", "v_cache"), "dense", _PORTABLE_DTYPES
-        ),
-        priority=Priority.PERFORMANT,
-        traits={
-            **_NPU_OPTIONS,
-            "page_size": frozenset({64, 128}),
-            "is_causal": frozenset({False, True}),
-        },
-    )
-    def torch_npu_mha_extend_with_kvcache(**kwargs):
-        return _mha_extend_with_kvcache(**kwargs)
-
-    @register_kernel(
-        "attention",
-        "mha_decode_with_kvcache",
-        name="torch_npu_mha_decode_with_kvcache",
-        solution="torch_npu",
-        capability=_NPU_CAPABILITY,
-        signatures=format_signatures(
-            ("q", "k_cache", "v_cache"), "dense", _PORTABLE_DTYPES
-        ),
-        priority=Priority.PERFORMANT,
-        traits={
-            **_NPU_OPTIONS,
-            "q_len": frozenset({1}),
-            "page_size": frozenset({64, 128}),
-        },
-    )
-    def torch_npu_mha_decode_with_kvcache(**kwargs):
-        return _mha_decode_with_kvcache(**kwargs)

@@ -1,2 +1,3 @@
-# Ascend native operators are supplied by tokenspeed-kernel-npu and flash_ops.
-torch-npu-memory-saver==0.1.6
+# Ascend operators are supplied through the uni-ops provider.
+mt-uni-ops>=0.1.1
+torch-npu-memory-saver==0.1.7

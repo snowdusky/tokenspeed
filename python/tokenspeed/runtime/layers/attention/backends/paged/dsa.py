@@ -46,6 +46,7 @@ from tokenspeed_kernel.ops.attention.dsa.flashinfer import (
     trtllm_sparse_mla_query_heads,
 )
 from tokenspeed_kernel.ops.attention.mla import mla_project_value
+from tokenspeed_kernel.ops.communication.iris import fp8_group_quantize_into
 from tokenspeed_kernel.ops.metadata import expand_k_row_lengths
 from tokenspeed_kernel.platform import current_platform
 from tokenspeed_kernel.registry import KernelRegistry, priority_band_name
@@ -71,6 +72,7 @@ from tokenspeed.runtime.layers.attention.configs.base import AttnConfig
 from tokenspeed.runtime.layers.attention.configs.dsa import (
     DSAConfig,
     dsa_history_gather_workspace_rows,
+    dsa_kv_cache_row_elements,
     dsa_kvp_history_prefill,
     index_k_row_bytes,
 )
@@ -137,12 +139,25 @@ def _projected(
     """``latent`` rows, or their projection through ``projection`` when given."""
     if projection is None:
         return latent
-    return mla_project_value(
+    out = mla_project_value(
         latent.view(latent.shape[0], heads, -1),
         projection.weight,
         gate=projection.gate,
         out=projection.out,
     )
+    _quantize_projected_groups(projection)
+    return out
+
+
+def _quantize_projected_groups(projection: ValueProjection) -> None:
+    """Fill ``projection``'s FP8 group outputs, when it carries them, from its
+    projected ``out``: the routes that project without the projected decode
+    (whose launch emits them) run the standalone reciprocal token-group
+    quantizer it matches bit for bit."""
+    if projection.fp8_out is not None or projection.fp8_scales_out is not None:
+        fp8_group_quantize_into(
+            projection.out, projection.fp8_out, projection.fp8_scales_out
+        )
 
 
 def _priority_band(name: str) -> str:
@@ -294,10 +309,14 @@ class HistoryPrefillPlan:
             numbered request-major over every extend request's prefix and
             chunk (``dsa_prefill_topk``'s workspace rows); a group's rows
             map into its own gathered pages.
+        page_table: ``[requests, pages]`` int32 gathered page of every
+            history page, which ``slots`` expands at ``page_size``.
     """
 
     groups: tuple[HistoryPrefillGroup, ...]
     slots: torch.Tensor
+    page_table: torch.Tensor
+    page_size: int
 
 
 def _make_dense_leaf(
@@ -380,7 +399,7 @@ class DSABackend(PagedAttentionBackend):
         self.qk_nope_head_dim = spec.qk_nope_head_dim
         self.qk_rope_head_dim = spec.qk_rope_head_dim
         self.v_head_dim = spec.v_head_dim
-        self.kv_cache_dim = spec.kv_cache_dim
+        self.kv_row_elements = dsa_kv_cache_row_elements(config)
         self.scaling = spec.scaling
         self.data_type = config.kv_cache_dtype
         self.q_data_type = config.dtype
@@ -970,15 +989,15 @@ class DSABackend(PagedAttentionBackend):
         if self._history_prefill:
             # A layer's top-k consumes its gathered index-K rows before the
             # layer gathers its latent rows, on the same stream.
-            kv_bytes = rows * self.kv_cache_dim * self.data_type.itemsize
+            kv_bytes = rows * self.kv_row_elements * self.data_type.itemsize
             buffer = torch.empty(
                 max(kv_bytes, rows * row_bytes), dtype=torch.uint8, device=self.device
             )
-            kv = buffer[:kv_bytes].view(self.data_type).view(rows, self.kv_cache_dim)
+            kv = buffer[:kv_bytes].view(self.data_type).view(rows, self.kv_row_elements)
             index_k = buffer[: rows * row_bytes].view(rows, row_bytes)
         else:
             kv = torch.empty(
-                (rows, self.kv_cache_dim), dtype=self.data_type, device=self.device
+                (rows, self.kv_row_elements), dtype=self.data_type, device=self.device
             )
             index_k = torch.empty(
                 (rows, row_bytes), dtype=torch.uint8, device=self.device
@@ -1000,7 +1019,7 @@ class DSABackend(PagedAttentionBackend):
         """
         row_bytes = index_k_row_bytes(self.index_head_dim, self.index_k_format)
         if (
-            workspace.kv.shape[1] != self.kv_cache_dim
+            workspace.kv.shape[1] != self.kv_row_elements
             or workspace.kv.dtype != self.data_type
             or workspace.index_k_format != self.index_k_format
             or workspace.index_k.shape[1] != row_bytes
@@ -1010,7 +1029,7 @@ class DSABackend(PagedAttentionBackend):
                 "history gather workspace geometry mismatch: "
                 f"kv {tuple(workspace.kv.shape)} {workspace.kv.dtype}, index_k "
                 f"{tuple(workspace.index_k.shape)} {workspace.index_k_format}, "
-                f"rows {workspace.rows}; this leaf gathers [{self.kv_cache_dim}] "
+                f"rows {workspace.rows}; this leaf gathers [{self.kv_row_elements}] "
                 f"{self.data_type} latent, {row_bytes}-byte {self.index_k_format} "
                 f"index-K rows in pages of {self.kernel_page_size}"
             )
@@ -1296,7 +1315,7 @@ class DSABackend(PagedAttentionBackend):
                 seq_lens[:bs], self.spec_num_tokens
             ).contiguous()
             metadata._dsa_plan = dsa_plan(
-                seq_lens_2d=metadata._dsa_seq_lens_2d,
+                seq_lens_2d=metadata._dsa_seq_lens_2d.view(bs, self.spec_num_tokens),
                 page_size=self.kernel_page_size,
             )
             self._publish_kv_seq_lens(metadata, bs)
@@ -1336,7 +1355,7 @@ class DSABackend(PagedAttentionBackend):
             causal_out=causal_kv_seq_lens,
         )
         dsa_plan(
-            seq_lens_2d=rows,
+            seq_lens_2d=rows.view(bs, k),
             page_size=self.kernel_page_size,
             out=metadata._dsa_plan,
         )
@@ -1471,9 +1490,6 @@ class DSABackend(PagedAttentionBackend):
         # after this init (the unified draft contract).
         if forward_mode.is_mixed() and not self.is_draft:
             metadata = self.forward_decode_metadata
-            # Per-token context lengths: the paged-MQA-logits kernel only supports
-            # next_n == 1, so each verify token is its own row (bs * spec_num_tokens
-            # rows).
             metadata._dsa_seq_lens_2d = _k_row_context_lengths(
                 seq_lens, self.spec_num_tokens
             ).contiguous()
@@ -1488,7 +1504,8 @@ class DSABackend(PagedAttentionBackend):
                 # generate dsa_plan as a placeholder
                 seq_lens_2d = metadata._dsa_seq_lens_2d
             metadata._dsa_plan = dsa_plan(
-                seq_lens_2d=seq_lens_2d, page_size=self.kernel_page_size
+                seq_lens_2d=seq_lens_2d.view(-1, self.spec_num_tokens),
+                page_size=self.kernel_page_size,
             )
 
         self._prefill_page_table = None
@@ -1639,8 +1656,9 @@ class DSABackend(PagedAttentionBackend):
             )
             query_start += query_rows
             first = last + 1
+        page_table = self._upload_history_plan(table)
         slots = build_prefill_kv_workspace_slots(
-            page_table=self._upload_history_plan(table),
+            page_table=page_table,
             seq_lens=self._upload_history_plan(
                 torch.tensor(history_lens, dtype=torch.int64)
             ),
@@ -1649,7 +1667,9 @@ class DSABackend(PagedAttentionBackend):
             device=torch.device(self.device),
             num_tokens=sum(history_lens),
         )
-        return HistoryPrefillPlan(groups=tuple(groups), slots=slots)
+        return HistoryPrefillPlan(
+            groups=tuple(groups), slots=slots, page_table=page_table, page_size=page
+        )
 
     def _upload_history_plan(self, host: torch.Tensor) -> torch.Tensor:
         """A pageable upload blocks the host until the stream drains the
@@ -1826,7 +1846,7 @@ class DSABackend(PagedAttentionBackend):
         instead, avoiding a full history copy. The tradeoff is mapping
         ``[local_query_rows, topk]`` indices for the selected rows.
 
-        Returns ``(kv, rows)``: a ``[pages * kernel_page_size, kv_cache_dim]``
+        Returns ``(kv, rows)``: a ``[pages * kernel_page_size, kv_row_elements]``
         view of the gather workspace (valid until the next gather into it) --
         a whole number of kernel pages, so every ``dsa_prefill`` solution's
         view of a flat ``[slots, dim]`` cache holds, paged or not; the padding
@@ -2574,7 +2594,9 @@ class DSABackend(PagedAttentionBackend):
         the latent projected through it; a head-sharded KVP combine applies it
         as it merges (``combine_project_attention_partials``), and the key
         split reduction does where ``projects_decode_values`` admits the
-        decode.
+        decode. Its FP8 group outputs, when set, are filled on every route:
+        the projected decode's launch emits them, the other routes quantize
+        the projected rows after.
 
         ``gathered_query`` is every rank's ``q`` as the owned top-k's score
         gather landed it, uint8 ``[ranks, rows, bytes]``: the rider
@@ -2716,6 +2738,8 @@ class DSABackend(PagedAttentionBackend):
                 value_projection.weight,
                 gate=value_projection.gate,
                 out=value_projection.out,
+                fp8_out=value_projection.fp8_out,
+                fp8_scales_out=value_projection.fp8_scales_out,
                 q_len_per_req=q_len_per_req,
                 solution=self.kernel_solution,
                 slot_order=self.slot_order,
@@ -2753,6 +2777,7 @@ class DSABackend(PagedAttentionBackend):
                     value_projection=value_projection,
                 )
                 if value_projection is not None:
+                    _quantize_projected_groups(value_projection)
                     return out
                 return _projected(
                     out.reshape(-1, heads * layer.v_head_dim), heads, value_projection
@@ -2789,13 +2814,15 @@ class DSABackend(PagedAttentionBackend):
         if use_dcp:
             local_output, local_lse = out
             if value_projection is not None and not keep_all_heads:
-                return combine_project_attention_partials(
+                out = combine_project_attention_partials(
                     local_output,
                     local_lse,
                     group=self.kvp_group,
                     rank=self.kvp_rank,
                     projection=value_projection,
                 )
+                _quantize_projected_groups(value_projection)
+                return out
             out = combine_attention_partials(
                 local_output,
                 local_lse,

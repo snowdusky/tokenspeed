@@ -29,6 +29,8 @@ import numpy as np
 import pytest
 import torch
 
+from tokenspeed.runtime.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+
 # ``test/`` (for ``ci_system``) and the repo root (for ``test.runtime.*``).
 _TEST_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, _TEST_DIR)
@@ -69,6 +71,7 @@ def configure_prefill(backend, heads=8):
 
     backend._retained_records = None
     backend._prefill_graph_enabled = True
+    backend._prefill_uses_state_pages = False
     backend.kda_backend = "cutedsl_kda"
     backend._prefill_metadata = {}
     backend._prefill_metadata_pool = None
@@ -118,11 +121,17 @@ def test_capacity_refresh_pads_unused_request_slots_with_one_scan_row(live):
     no work at all."""
     lengths = [129, 130, 131][:live]
     retained = prepare_capacity_prefill_metadata(
-        _live_metadata([100] * 4, "cuda"), 512, None, checkpoints=None
+        _live_metadata([100] * 4, "cuda"),
+        512,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
     )
     source = _live_metadata(lengths, "cuda")
     assert (
-        prepare_capacity_prefill_metadata(source, 512, retained, checkpoints=None)
+        prepare_capacity_prefill_metadata(
+            source, 512, retained, checkpoints=None, allow_empty_slots=False
+        )
         is retained
     )
     total = sum(lengths)
@@ -143,7 +152,11 @@ def test_capacity_refresh_pads_unused_request_slots_with_one_scan_row(live):
     assert retained.prefill_token_extent == 512
     with pytest.raises(ValueError, match="exceed the captured capacity"):
         prepare_capacity_prefill_metadata(
-            _live_metadata([510], "cuda"), 512, retained, checkpoints=None
+            _live_metadata([510], "cuda"),
+            512,
+            retained,
+            checkpoints=None,
+            allow_empty_slots=False,
         )
 
 
@@ -152,10 +165,18 @@ def test_capacity_scrub_zeroes_rows_past_the_live_total():
     """The padded rows are zeroed by a device-side bound, never a Python int
     the capture would freeze."""
     retained = prepare_capacity_prefill_metadata(
-        _live_metadata([2, 2, 2], "cuda"), 8, None, checkpoints=None
+        _live_metadata([2, 2, 2], "cuda"),
+        8,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
     )
     prepare_capacity_prefill_metadata(
-        _live_metadata([3, 2], "cuda"), 8, retained, checkpoints=None
+        _live_metadata([3, 2], "cuda"),
+        8,
+        retained,
+        checkpoints=None,
+        allow_empty_slots=False,
     )
     rows = torch.ones(8, 4, device="cuda")
     extra = torch.ones(8, device="cuda")
@@ -169,7 +190,11 @@ def test_capacity_scrub_writes_only_the_padding_rows_of_strided_inputs():
     """A projection column view loses only its padding rows' own columns; a
     view whose rows are not contiguous is scrubbed too."""
     retained = prepare_capacity_prefill_metadata(
-        _live_metadata([3, 2], "cuda"), 8, None, checkpoints=None
+        _live_metadata([3, 2], "cuda"),
+        8,
+        None,
+        checkpoints=None,
+        allow_empty_slots=False,
     )
     projection = torch.ones(8, 3000, device="cuda", dtype=torch.bfloat16)
     transposed = torch.ones(24, 8, device="cuda", dtype=torch.bfloat16).T
@@ -200,7 +225,11 @@ def test_capacity_scrub_compiles_nothing_new_across_forwards():
 
     def scrub(lengths, bucket):
         metadata = prepare_capacity_prefill_metadata(
-            _live_metadata(lengths, "cuda"), bucket, None, checkpoints=None
+            _live_metadata(lengths, "cuda"),
+            bucket,
+            None,
+            checkpoints=None,
+            allow_empty_slots=False,
         )
         rows = torch.ones(bucket, 96, device="cuda", dtype=torch.bfloat16)
         metadata.scrub_padding(rows)
@@ -281,7 +310,11 @@ def test_outer_graph_inlines_state_layers_and_retains_full_attention_break():
 
     leaf = object.__new__(Leaf)
     configure_prefill(leaf)
-    leaf.cache_pool = object()
+    leaf.cache_pool = SimpleNamespace(
+        arena=SimpleNamespace(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
+    )
     leaf.forward_metadata = metadata("cuda", 1)
     full = object.__new__(Leaf)
     full.forward_metadata = None
@@ -306,7 +339,9 @@ def test_outer_graph_inlines_state_layers_and_retains_full_attention_break():
 
     forward()
     torch.cuda.synchronize()
-    ordinary = BreakableCapture()
+    ordinary = BreakableCapture(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+    )
     with ordinary:
         forward()
     assert ordinary.num_segments == 7  # Three eager breaks + four graphs.
@@ -314,7 +349,9 @@ def test_outer_graph_inlines_state_layers_and_retains_full_attention_break():
     retained = leaf.forward_metadata
     forward()
     torch.cuda.synchronize()
-    merged = BreakableCapture()
+    merged = BreakableCapture(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+    )
     with merged:
         output = forward()
     assert merged.num_segments == 3  # Only full attention remains an eager break.
@@ -357,7 +394,11 @@ def test_eager_and_capture_use_the_same_metadata_contract_without_retaining_eage
 
     backend = object.__new__(KdaAttnBackend)
     configure_prefill(backend)
-    backend.cache_pool = object()
+    backend.cache_pool = SimpleNamespace(
+        arena=SimpleNamespace(
+            memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+        )
+    )
     original = metadata("cuda", 1)
     backend.forward_metadata = original
     backend.prepare_prefill_metadata(8, 1, ForwardMode.EXTEND, capture=False)
@@ -390,9 +431,19 @@ def test_eager_and_capture_use_the_same_metadata_contract_without_retaining_eage
 @pytest.mark.parametrize("batch_size", [1, 2, 4])
 # 128 heads: one request takes the persistent scan below 256 SMs, as the capture does.
 @pytest.mark.parametrize(
-    ("backend_name", "heads"), [("cutedsl_kda", 8), ("cutedsl_kda", 128), ("cudnn", 8)]
+    ("backend_name", "heads", "request_rows"),
+    [
+        ("cutedsl_kda", 8, True),
+        ("cutedsl_kda", 128, True),
+        ("cudnn", 8, True),
+        # As KDA serves: its prefill metadata carries no request rows, and the
+        # executor stages each row's execution slot on its own.
+        ("cutedsl_kda", 8, False),
+    ],
 )
-def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, heads):
+def test_outer_graph_replays_lengths_pages_and_states(
+    batch_size, backend_name, heads, request_rows
+):
     from tokenspeed_kernel.ops.attention.gdn.triton import (
         CAUSAL_CONV1D_BLOCK_M,
         build_causal_conv1d_prefill_metadata,
@@ -434,14 +485,29 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
     correction.copy_((0.01 * torch.arange(1, 11, device="cuda")).view(10, 1, 1, 1))
     key.fill_(0.02)
     decay.fill_(0.9)
-    # The accepted count every layer shares; this forward's only KDA layer
-    # gathers with it and then clears it.
-    length = torch.zeros(10, 1, device="cuda", dtype=torch.int32)
-    backend._replay_length = length
+    # The accepted count and ring state every layer shares; this forward's
+    # only KDA layer gathers with the count and then clears both.
+    backend._retained_slot_state = torch.zeros(10, 2, device="cuda", dtype=torch.int32)
+    length = backend._replay_length = backend._retained_slot_state[:, :1]
+    # Each slot's pre-convolution ring, unseeded: the pages hold the windows.
+    backend._qkv_ring = torch.zeros(
+        10, 1, 4, 3 * channels, device="cuda", dtype=torch.bfloat16
+    )
+    # InputBuffers.execution_slots_buf, as the executor binds it for max_bs 8:
+    # each row's execution slot, the padding slot 9 past the batch. The
+    # captured gather reads it in place.
+    execution_slots = torch.full((8,), 9, device="cuda", dtype=torch.int64)
+    backend._execution_slots = execution_slots
     backend._state_layer_ids = lambda: [0]
     backend.__dict__.update(
         is_draft=False,
-        cache_pool=object(),
+        cache_pool=SimpleNamespace(
+            arena=SimpleNamespace(
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    False, device="cuda"
+                )
+            )
+        ),
         kda_backend=backend_name,
         kda_recurrent_layout="v_major",
         # As _publish_cache_pool: only a plan-taking kernel gets a shared plan.
@@ -503,12 +569,24 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
         )
         return core.flatten(1) * rows[: core.shape[0], 3 * channels : 4 * channels]
 
-    def reset(metadata):
+    def row_slots(count, page_shift):
+        """Each row's execution slot. With request rows in the metadata it is
+        the row's request row, as on a fused role; without them, a slot no
+        request row names, which only the staged vector carries."""
+        slots = (2 * torch.arange(count, device="cuda") + page_shift) % 8 + 1
+        return slots if request_rows else 9 - slots
+
+    def stage(slots):
+        execution_slots.fill_(9)
+        execution_slots[: slots.numel()].copy_(slots)
+
+    def reset(metadata, slots):
         conv.copy_(initial_conv)
         states.copy_(initial_states)
         length.fill_(3)
         shared = metadata.state_in_blocks_by_group["state"] == 8
-        length[metadata.req_pool_indices[shared].long()] = 0
+        length[slots[shared]] = 0
+        stage(slots)
 
     def assert_scan_close(actual, expected):
         if backend_name == "cutedsl_kda":
@@ -533,10 +611,8 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
         return MambaForwardMetadata(
             query_start_loc=bounds,
             req_pool_indices=(
-                2 * torch.arange(len(prefixes), device="cuda") + page_shift
-            )
-            % 8
-            + 1,
+                row_slots(len(prefixes), page_shift) if request_rows else None
+            ),
             scan_query_start_loc=scan_bounds,
             query_start_loc_int64=scan_bounds,
             # As init_forward_metadata: one plan for every layer's scan.
@@ -589,6 +665,7 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
     cases.append(([1] * batch_size, [0] * batch_size))
     # Exercise the real outer startup loop and shared-pool ownership.
     owner = object.__new__(PrefillGraph)
+    owner.memory_saver_adapter = backend.cache_pool.arena.memory_saver_adapter
     # KDA has no CED narrowing; the split encoder/decoder capture stays off.
     owner._narrowing = None
     owner.config = SimpleNamespace(
@@ -610,6 +687,7 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
 
     def dummy(bucket, bs):
         backend.forward_metadata = live_metadata([bucket // bs] * bs, [0] * bs, 2)
+        stage(row_slots(bs, 2))
         return SimpleNamespace(
             bs=bs,
             capture_hidden_mode=CaptureHiddenMode.NULL,
@@ -633,10 +711,14 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
         "query_start_loc": fixed.query_start_loc,
         "scan_query_start_loc": fixed.scan_query_start_loc,
         "query_start_loc_int64": fixed.query_start_loc_int64,
-        "request_slots": fixed.req_pool_indices,
         "state_in": fixed.state_in_blocks_by_group["state"],
         "state_out": fixed.state_out_blocks_by_group["state"],
     }
+    if request_rows:
+        retained["request_slots"] = fixed.req_pool_indices
+    else:
+        # Nothing restages request rows before a replay.
+        assert fixed.req_pool_indices is None
     if backend_name == "cutedsl_kda":
         # The captured layers read the retained plan, refreshed in place.
         retained["plan_order"] = fixed.prefill_scan_plan.sequence_order
@@ -650,9 +732,10 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
         projection.normal_()
         backend.forward_metadata = live_metadata(lengths, prefixes, 2 + index % 2)
         source = backend.forward_metadata
-        reset(source)
+        slots = row_slots(len(lengths), 2 + index % 2)
+        reset(source, slots)
         expected_lengths = length.clone()
-        expected_lengths[source.req_pool_indices.long()] = 0
+        expected_lengths[slots] = 0
         from test.runtime.kda_torch_reference import kda_prefill_reference
 
         expected_conv, expected_states = initial_conv.clone(), initial_states.clone()
@@ -672,7 +755,7 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
                 else torch.zeros_like(initial_conv[0])
             )
             if prefix:
-                slot = int(source.req_pool_indices[row])
+                slot = int(slots[row])
                 for step in range(int(length[slot, 0])):
                     initial = (
                         initial * decay[slot, :, step, None, :]
@@ -707,9 +790,9 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
         # Uncaptured shapes use the same builder with transient storage. Check
         # its eager output/state too, not just eager on a retained graph buffer.
         backend.forward_metadata = prepare_capacity_prefill_metadata(
-            source, bucket, None, checkpoints=None
+            source, bucket, None, checkpoints=None, allow_empty_slots=False
         )
-        reset(source)
+        reset(source, slots)
         fresh_eager = forward(compact=False)[: sum(lengths)].clone()
         assert_scan_close(fresh_eager, expected)
         assert torch.equal(conv.view(torch.uint8), expected_conv.view(torch.uint8))
@@ -720,7 +803,7 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
         # does not admit, such as MIXED batches).
         for metadata in (backend.forward_metadata, source):
             backend.forward_metadata = metadata
-            reset(source)
+            reset(source, slots)
             ordinary.replay(valid_rows=sum(lengths))
             assert_scan_close(ordinary_output[: sum(lengths)], expected)
             assert torch.equal(conv.view(torch.uint8), expected_conv.view(torch.uint8))
@@ -730,7 +813,7 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
         backend.prepare_prefill_metadata(
             bucket, batch_size, ctx.forward_mode, capture=False
         )
-        reset(source)
+        reset(source, slots)
         eager = forward(compact=False)[: sum(lengths)].clone()
         assert_scan_close(eager, expected)
         assert torch.equal(conv.view(torch.uint8), expected_conv.view(torch.uint8))
@@ -744,7 +827,7 @@ def test_outer_graph_replays_lengths_pages_and_states(batch_size, backend_name, 
         backend.prepare_prefill_metadata(
             bucket, batch_size, ctx.forward_mode, capture=False
         )
-        reset(source)
+        reset(source, slots)
         capture.replay(valid_rows=sum(lengths))
         assert addresses == {
             name: tensor.data_ptr() for name, tensor in retained.items()
@@ -791,10 +874,17 @@ def test_plain_metadata_norms_the_zero_padded_bucket():
     )
     backend = object.__new__(KdaAttnBackend)
     configure_prefill(backend)
-    backend._replay_length = torch.zeros(4, 1, device="cuda", dtype=torch.int32)
+    backend._retained_slot_state = torch.zeros(4, 2, device="cuda", dtype=torch.int32)
+    backend._replay_length = backend._retained_slot_state[:, :1]
     backend.__dict__.update(
         is_draft=False,
-        cache_pool=object(),
+        cache_pool=SimpleNamespace(
+            arena=SimpleNamespace(
+                memory_saver_adapter=TorchMemorySaverAdapter.create(
+                    False, device="cuda"
+                )
+            )
+        ),
         kda_backend="auto",
         kda_recurrent_layout=kda_recurrent_layout(),
     )
@@ -920,7 +1010,9 @@ def test_outer_owner_selects_matching_graph_and_refreshes_before_replay(
         del owner._captures[8, capture_bs]
     owner.dp_size = 1
     owner.attn_backend = SimpleNamespace(
-        step_counter=object() if transfer else None, prepare_prefill_metadata=prepare
+        step_counter=object() if transfer else None,
+        prepare_prefill_metadata=prepare,
+        prefill_graph_allows_empty_slots=False,
     )
     # No Host L2 tier: nothing to wait for before the replay.
     owner.token_to_kv_pool = SimpleNamespace(layerwise_load_tracker=None)
@@ -1013,7 +1105,9 @@ def test_replay_waits_for_the_whole_host_load_before_the_first_segment(consumers
     }
     owner.dp_size = 1
     owner.attn_backend = SimpleNamespace(
-        step_counter=None, prepare_prefill_metadata=prepare
+        step_counter=None,
+        prepare_prefill_metadata=prepare,
+        prefill_graph_allows_empty_slots=False,
     )
     owner.token_to_kv_pool = SimpleNamespace(
         layerwise_load_tracker=tracker, layer_accesses_wait_for_load=False
@@ -1085,7 +1179,9 @@ def test_request_bucket_selection_reserves_dummy_scan_tokens(bs, tokens, expecte
     owner._narrowing = None
     owner.disable = False
     owner.dp_size = 1
-    owner.attn_backend = SimpleNamespace(step_counter=None)
+    owner.attn_backend = SimpleNamespace(
+        step_counter=None, prefill_graph_allows_empty_slots=False
+    )
     owner._captures = {
         (bucket, count): None for bucket in (8, 16) for count in (None, 1, 2, 4)
     }
@@ -1127,11 +1223,18 @@ def test_inline_capture_request_counts(sizes, bucket, expected):
         data_parallel_size=2,
         prefill_graph_capture_batch_sizes=sizes,
     )
-    assert resolve_prefill_capture_batch_sizes(config, token_bucket=bucket) == expected
+    assert (
+        resolve_prefill_capture_batch_sizes(
+            config, token_bucket=bucket, allow_empty_slots=False
+        )
+        == expected
+    )
     for invalid in [[0], [-1], [5]]:
         config.prefill_graph_capture_batch_sizes = invalid
         with pytest.raises(ValueError, match="capture batch sizes"):
-            resolve_prefill_capture_batch_sizes(config, token_bucket=bucket)
+            resolve_prefill_capture_batch_sizes(
+                config, token_bucket=bucket, allow_empty_slots=False
+            )
 
 
 def test_outer_capture_records_one_variant_per_configured_request_count():
@@ -1168,6 +1271,7 @@ def test_outer_capture_records_one_variant_per_configured_request_count():
     owner.attn_backend = SimpleNamespace(
         prepare_prefill_metadata=prepare,
         admits_prefill_graph=lambda *_a, **_k: True,
+        prefill_graph_allows_empty_slots=False,
     )
     owner.make_dummy_batch = lambda bucket, bs: SimpleNamespace(
         bs=bs,
@@ -1339,7 +1443,11 @@ def kimi_host_cache():
     model_executor._cache_runtime_contract = pool.arena.runtime_contract
     model_executor._cache_kvp_rank = 0
     model_executor.drafter = None
-    handle = DeviceHandle(model_executor, host_cache_executor=executor)
+    handle = DeviceHandle(
+        model_executor,
+        host_cache_executor=executor,
+        fence_l2_transfers_before_forward=False,
+    )
     handle.bind_forward_thread()
 
     leaf = object.__new__(Leaf)
@@ -1603,7 +1711,9 @@ def test_an_inline_kda_replay_reads_a_loaded_state_after_the_load(kimi_host_cach
     leaf.prepare_prefill_metadata(_BUCKET, 1, ForwardMode.EXTEND, capture=True)
     forward()
     torch.cuda.synchronize()
-    inline = BreakableCapture()
+    inline = BreakableCapture(
+        memory_saver_adapter=TorchMemorySaverAdapter.create(False, device="cuda")
+    )
     with maybe_inference_mode(), inline:
         inline_output = forward()
     assert inline.num_segments == 1

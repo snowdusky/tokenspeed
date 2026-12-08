@@ -20,10 +20,18 @@
 
 """Ascend activation kernels."""
 
-from tokenspeed_kernel_npu.ops.activation import (
+from uni_ops import (
     dequant_silu_and_mul_quant,
-    silu_and_mul,
+)
+from uni_ops import silu_and_mul as _silu_and_mul
+from uni_ops import (
     silu_and_mul_quant,
 )
+
+
+def silu_and_mul(x, out=None):
+    """Preserve the kernel facade's output-buffer contract."""
+    return _silu_and_mul(x, out=out)
+
 
 __all__ = ["dequant_silu_and_mul_quant", "silu_and_mul", "silu_and_mul_quant"]
