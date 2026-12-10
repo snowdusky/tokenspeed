@@ -27,6 +27,8 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 
+from tokenspeed.runtime.utils.common import copy_to_cpu_non_blocking
+
 if TYPE_CHECKING:
     from tokenspeed.runtime.execution._draft_overlap import RoundFence
     from tokenspeed.runtime.grammar.capturable_grammar import (
@@ -313,7 +315,7 @@ class ForwardLogprobs:
         landed = {}
         for name, value in fields.items():
             # Preserve ordinary logprob copies, including CPU storage reuse.
-            landed[name] = None if value is None else value.to("cpu", non_blocking=True)
+            landed[name] = None if value is None else copy_to_cpu_non_blocking(value)
         if rows is not None:
             if sampled is None or sampled.shape != rows.shape[:1]:
                 raise ValueError("binary rows must have one sampled logprob per row")

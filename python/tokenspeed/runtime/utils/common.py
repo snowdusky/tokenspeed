@@ -180,6 +180,21 @@ def is_pin_memory_available() -> bool:
     return torch.cuda.is_available()
 
 
+def copy_to_cpu_non_blocking(tensor: torch.Tensor) -> torch.Tensor:
+    """Copy a device tensor to host asynchronously, staging pinned memory on NPU.
+
+    On Ascend NPU, ``tensor.to("cpu", non_blocking=True)`` into pageable host
+    memory can fall back to a synchronous copy outside the recorded event stream.
+    """
+    if tensor.device.type == "npu" and is_pin_memory_available():
+        dst = torch.empty(
+            tensor.shape, dtype=tensor.dtype, device="cpu", pin_memory=True
+        )
+        dst.copy_(tensor, non_blocking=True)
+        return dst
+    return tensor.to("cpu", non_blocking=True)
+
+
 class LayerFn(Protocol):
     def __call__(self, idx: int, prefix: str) -> torch.nn.Module: ...
 

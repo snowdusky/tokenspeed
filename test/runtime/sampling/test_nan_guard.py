@@ -165,3 +165,58 @@ def test_flags_cpu_returns_this_steps_flags():
 
     assert flags.device.type == "cpu"
     assert flags.tolist() == [0, 1]
+
+
+def test_copy_to_cpu_non_blocking_stages_pinned_host_on_npu(monkeypatch):
+    from tokenspeed.runtime.execution.types import ForwardLogprobs
+    from tokenspeed.runtime.utils import common
+
+    pinned_calls = []
+
+    class _FakeNpuTensor:
+        def __init__(self, values: list[int], dtype: torch.dtype):
+            self._host = torch.tensor(values, dtype=dtype)
+            self.shape = self._host.shape
+            self.dtype = self._host.dtype
+            self.device = type("_Dev", (), {"type": "npu"})()
+
+        def to(self, *args, **kwargs):
+            raise AssertionError("NPU async D2H must use pinned copy_ instead of .to()")
+
+    real_empty = torch.empty
+
+    class _FakePinnedDst:
+        def __init__(self, shape, dtype):
+            self.data = real_empty(shape, dtype=dtype)
+            self.copied = False
+
+        def copy_(self, src, non_blocking=False):
+            assert non_blocking is True
+            self.data.copy_(src._host)
+            self.copied = True
+            return self
+
+    def _fake_empty(shape, *, dtype, device=None, pin_memory=False):
+        pinned_calls.append((tuple(shape), dtype, device, pin_memory))
+        assert pin_memory is True
+        return _FakePinnedDst(shape, dtype)
+
+    monkeypatch.setattr(common, "is_pin_memory_available", lambda: True)
+    monkeypatch.setattr(common.torch, "empty", _fake_empty)
+
+    fake_flags = _FakeNpuTensor([0, 1], torch.int32)
+    staged = common.copy_to_cpu_non_blocking(fake_flags)
+    assert staged.copied is True
+    assert staged.data.tolist() == [0, 1]
+
+    fake_lp = _FakeNpuTensor([1, 2], torch.float32)
+    lp = ForwardLogprobs(input_token_logprobs=fake_lp).to_host()
+    assert lp.input_token_logprobs.copied is True
+    assert lp.input_token_logprobs.data.tolist() == [1.0, 2.0]
+    assert len(pinned_calls) == 2
+
+    # Non-NPU tensors continue using .to("cpu", non_blocking=True) directly.
+    cpu_tensor = torch.tensor([3, 4], dtype=torch.int32)
+    out = common.copy_to_cpu_non_blocking(cpu_tensor)
+    assert out.tolist() == [3, 4]
+    assert len(pinned_calls) == 2

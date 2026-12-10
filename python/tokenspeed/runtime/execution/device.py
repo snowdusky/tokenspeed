@@ -1972,6 +1972,11 @@ def _uses_cooperative_mega_moe(server_args: ServerArgs) -> bool:
     )
 
 
+def _should_fence_l2_transfers_before_forward(server_args: ServerArgs) -> bool:
+    """Return whether L2 transfer streams must be fenced before each forward."""
+    return _uses_cooperative_mega_moe(server_args) or server_args.device == "npu"
+
+
 def build_device_side(
     *,
     server_args,
@@ -2811,7 +2816,9 @@ def build_device_side(
                 else None
             ),
             peer_outbox=peer_outbox,
-            fence_l2_transfers_before_forward=_uses_cooperative_mega_moe(server_args),
+            fence_l2_transfers_before_forward=(
+                _should_fence_l2_transfers_before_forward(server_args)
+            ),
         ),
     )
 

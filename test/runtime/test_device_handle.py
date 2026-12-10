@@ -2484,6 +2484,30 @@ def test_uses_cooperative_mega_moe_detects_target_and_draft_backends(
     assert _uses_cooperative_mega_moe(args) is expected
 
 
+@pytest.mark.parametrize(
+    ("device", "moe_backend", "draft_moe_backend", "expected"),
+    [
+        ("npu", "auto", None, True),
+        ("npu", "flashinfer_trtllm", "auto", True),
+        ("cuda", "auto", None, False),
+        ("cuda", "mega_moe", None, True),
+        ("rocm", "auto", None, False),
+    ],
+)
+def test_should_fence_l2_transfers_before_forward(
+    device: str, moe_backend: str, draft_moe_backend: str | None, expected: bool
+) -> None:
+    """NPU and cooperative MegaMoE backends fence L2 transfers before forward."""
+    from tokenspeed.runtime.execution.device import (
+        _should_fence_l2_transfers_before_forward,
+    )
+
+    args = SimpleNamespace(
+        device=device, moe_backend=moe_backend, draft_moe_backend=draft_moe_backend
+    )
+    assert _should_fence_l2_transfers_before_forward(args) is expected
+
+
 @pytest.fixture
 def strict_sync_mode(monkeypatch):
     from tokenspeed.runtime.execution.device import arm_data_plane_sync_debug

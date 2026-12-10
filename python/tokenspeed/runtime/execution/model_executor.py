@@ -165,7 +165,10 @@ from tokenspeed.runtime.sampling.sampling_batch_info import (
 from tokenspeed.runtime.sampling.tree_verify import TreeVerifyBatch, accepted_path_rows
 from tokenspeed.runtime.sampling.utils import top_token_logprobs
 from tokenspeed.runtime.utils import get_colorful_logger, is_pin_memory_available
-from tokenspeed.runtime.utils.common import maybe_inference_mode
+from tokenspeed.runtime.utils.common import (
+    copy_to_cpu_non_blocking,
+    maybe_inference_mode,
+)
 from tokenspeed.runtime.utils.env import envs
 from tokenspeed.runtime.utils.hf_transformers_utils import get_context_length
 from tokenspeed.runtime.utils.nvtx import nvtx_range
@@ -3449,9 +3452,11 @@ class ModelExecutor:
                     and num_extends == 0
                     and self.tree_spec is None
                 ):
-                    spec_candidate_tokens = self.input_buffers.input_ids_buf[
-                        : bs * self.config.spec_num_tokens
-                    ].to("cpu", non_blocking=True)
+                    spec_candidate_tokens = copy_to_cpu_non_blocking(
+                        self.input_buffers.input_ids_buf[
+                            : bs * self.config.spec_num_tokens
+                        ]
+                    )
 
                 # Defensive clamp into the valid vocab range (kept from the
                 # pre-pack path). An out-of-range token id -- e.g. a stale/corrupt
@@ -3476,14 +3481,14 @@ class ModelExecutor:
                 if packed is not None:
                     output_tokens, output_lengths = packed
                 else:
-                    output_tokens = output_tokens.to("cpu", non_blocking=True)
-                    output_lengths = output_lengths.to("cpu", non_blocking=True)
+                    output_tokens = copy_to_cpu_non_blocking(output_tokens)
+                    output_lengths = copy_to_cpu_non_blocking(output_lengths)
 
                 if output_logprobs is not None:
-                    output_logprobs = output_logprobs.to("cpu", non_blocking=True)
+                    output_logprobs = copy_to_cpu_non_blocking(output_logprobs)
                 if output_cumulative_probs is not None:
-                    output_cumulative_probs = output_cumulative_probs.to(
-                        "cpu", non_blocking=True
+                    output_cumulative_probs = copy_to_cpu_non_blocking(
+                        output_cumulative_probs
                     )
                 if forward_logprobs is not None:
                     forward_logprobs = forward_logprobs.to_host()
@@ -3492,9 +3497,7 @@ class ModelExecutor:
 
                 output_nan_flags = self.nan_guard.flags_cpu
                 # Every row as the stop conditions and the commit left it.
-                output_request_ends = self.request_ends[:bs].to(
-                    "cpu", non_blocking=True
-                )
+                output_request_ends = copy_to_cpu_non_blocking(self.request_ends[:bs])
 
                 copy_event = self.device_module.Event()
                 copy_event.record()
@@ -3510,9 +3513,12 @@ class ModelExecutor:
                 # complete_round).
                 if total_tokens > 0:
                     self.drafter.complete_round()
-                next_input_ids = self.runtime_states.future_input_map.index_select(
-                    0, self.input_buffers.req_pool_indices_buf[:num_extends]
-                ).to("cpu", non_blocking=True)
+                next_input_ids = copy_to_cpu_non_blocking(
+                    self.runtime_states.future_input_map.index_select(
+                        0, self.input_buffers.req_pool_indices_buf[:num_extends]
+                    )
+                )
+                copy_event = self.device_module.Event()
                 copy_event.record()
             if self.forward_step.draft_overlap is not None:
                 copy_event = self.forward_step.draft_overlap.fence_outputs(copy_event)
