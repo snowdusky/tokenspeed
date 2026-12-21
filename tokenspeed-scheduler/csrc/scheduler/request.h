@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <limits>
@@ -53,6 +54,7 @@ public:
 
     // Last reason a hinted reader kept local admission available. Emitted only when it takes it.
     const char* peer_local_reason{nullptr};
+    std::chrono::steady_clock::time_point SubmittedAt() const { return submitted_at_; }
     const std::string& Id() const { return id_; }
     std::uint64_t AdmissionId() const { return admission_id_; }
     std::uint64_t NextRestoreSequence() {
@@ -445,6 +447,7 @@ private:
     }
 
     std::optional<LocalProbePlan> local_probe_plan_{};
+    std::chrono::steady_clock::time_point submitted_at_{std::chrono::steady_clock::now()};
     std::string id_;
     std::uint64_t admission_id_{0};
     std::uint64_t restore_sequence_{0};
