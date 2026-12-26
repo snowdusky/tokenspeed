@@ -413,6 +413,25 @@ class CachePoolBinding:
         for child in self.child_backends():
             child.initialize_local_decode_slots(request_slots, stream=stream)
 
+    def on_cache_pages_invalidated(
+        self, pages: Mapping[str, Sequence[int]] | Sequence[int]
+    ) -> None:
+        """Observe virtual cache pages about to be zeroed or overwritten by copies.
+
+        Called on the executor before KVP owner filtering so backends caching
+        virtual-page history across ranks can invalidate stale entries cleanly.
+        """
+        for child in self.child_backends():
+            child.on_cache_pages_invalidated(pages)
+
+    def build_managed_cache_metadata(self, forward_op, **kwargs):
+        """Build per-batch managed cache metadata for this attention backend."""
+        from tokenspeed.runtime.layers.attention.backends.cache_metadata import (
+            build_managed_cache_metadata,
+        )
+
+        return build_managed_cache_metadata(forward_op, **kwargs)
+
     def deferred_decode_state_groups(self) -> frozenset[str]:
         """State groups whose decode state reaches the live block only when
         this node commits it at a request's end or a retraction.

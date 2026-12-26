@@ -904,6 +904,8 @@ class ModelExecutor:
             grammar_backend=config.grammar_backend,
             disable_capturable=config.disable_capturable_grammar,
             is_nvidia=current_platform().is_nvidia,
+            is_npu=current_platform().is_npu,
+            pp_size=config.pp_size,
             max_bs=max_bs,
             vocab_size=config.vocab_size,
             max_tokens_per_req=spec_num_tokens,
@@ -2402,7 +2404,7 @@ class ModelExecutor:
                 sampling_info,
                 vocab_mask=self.drafter.pack_grammar_vocab_mask(
                     sampling_info.vocab_mask,
-                    num_tokens=logits_output.next_token_logits.shape[0],
+                    num_tokens=ctx.input_num_tokens,
                 ),
             )
 
@@ -2453,12 +2455,17 @@ class ModelExecutor:
             ):
                 if requests.start == requests.stop:
                     continue
-                self.runtime_states.future_input_map[indices[requests]] = (
-                    next_round_input_ids[requests].to(torch.int32)
-                )
-                self.runtime_states.mark_spec_candidates_drafted(indices[requests])
+                slots = indices[requests]
+                rows = next_round_input_ids[requests]
+                if (
+                    self.tree_spec is None
+                    and self.drafter.commit_proposals_to_future_map(rows, slots)
+                ):
+                    continue
+                self.runtime_states.future_input_map[slots] = rows.to(torch.int32)
+                self.runtime_states.mark_spec_candidates_drafted(slots)
                 if self.tree_spec is not None:
-                    self.runtime_states.future_parent_map[indices[requests]] = (
+                    self.runtime_states.future_parent_map[slots] = (
                         self.tree_spec.draft_parent_buf[requests]
                     )
             self._record_draft_final_cache_step(ctx.num_extends)
@@ -2852,6 +2859,12 @@ class ModelExecutor:
                 (both ends share one owner by construction); a replicated
                 group copies every pair.
         """
+        self.attn_backend.on_cache_pages_invalidated(
+            {
+                group_id: [dst for _, dst in moves]
+                for group_id, moves in pairs.items()
+            }
+        )
         local_pairs = {
             group_id: local
             for group_id, local in local_page_pairs_by_group(
@@ -2878,6 +2891,7 @@ class ModelExecutor:
         """
         if not pages:
             return None
+        self.attn_backend.on_cache_pages_invalidated(pages)
         self.default_stream.wait_stream(self.execution_stream)
 
         if isinstance(pages, Mapping):
@@ -3131,7 +3145,7 @@ class ModelExecutor:
             if bs > 0:
                 # Check the per-group tables' structure and pack them once for
                 # this batch; the page IDs only under the diagnostic.
-                cache_metadata = build_managed_cache_metadata(
+                cache_metadata = self.attn_backend.build_managed_cache_metadata(
                     forward_op,
                     memory_saver_adapter=self.memory_saver_adapter,
                     device=self.device,

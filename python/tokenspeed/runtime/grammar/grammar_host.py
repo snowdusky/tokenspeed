@@ -53,6 +53,9 @@ _ext_lock = threading.Lock()
 _CPP_SRC = r"""
 #ifdef TOKENSPEED_GRAMMAR_HOST_NODE
 #include <cuda_runtime.h>
+#elif defined(TOKENSPEED_GRAMMAR_NPU_HOST_NODE)
+#include <torch_npu/csrc/core/npu/NPUGraph.h>
+#include <torch_npu/csrc/core/npu/NPUStream.h>
 #endif
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -506,8 +509,8 @@ class Filler {
     uint64_t epoch_ = 0;
 };
 
-#ifdef TOKENSPEED_GRAMMAR_HOST_NODE
-// Runs each forward's grammar work as a CUDA host node.
+#if defined(TOKENSPEED_GRAMMAR_HOST_NODE) || defined(TOKENSPEED_GRAMMAR_NPU_HOST_NODE)
+// Runs each forward's grammar work as a host node.
 class Host {
   public:
     Host(std::shared_ptr<Filler> filler, uintptr_t output_tokens, uintptr_t accept_lengths)
@@ -548,6 +551,7 @@ class Host {
         return queue_.size();
     }
 
+#ifdef TOKENSPEED_GRAMMAR_HOST_NODE
     void Launch(uintptr_t stream) {
         cudaError_t error =
             cudaLaunchHostFunc(reinterpret_cast<cudaStream_t>(stream), &Host::Execute, this);
@@ -556,9 +560,18 @@ class Host {
                 std::string("cudaLaunchHostFunc failed: ") + cudaGetErrorString(error));
         }
     }
+#elif defined(TOKENSPEED_GRAMMAR_NPU_HOST_NODE)
+    void Launch() {
+        c10_npu::launch_host_func(c10_npu::getCurrentNPUStream(), &Host::Execute, this);
+    }
+#endif
 
   private:
+#ifdef TOKENSPEED_GRAMMAR_HOST_NODE
     static void CUDART_CB Execute(void* self) {
+#else
+    static void Execute(void* self) {
+#endif
         try {
             static_cast<Host*>(self)->Run();
         } catch (const std::exception& error) {
@@ -630,7 +643,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def(py::init<uintptr_t, int64_t, int64_t, int64_t, uintptr_t>())
         // Keeps the GIL, as the matcher calls from Python do: each takes microseconds.
         .def("fill", &Filler::FillNow);
-#ifdef TOKENSPEED_GRAMMAR_HOST_NODE
+#if defined(TOKENSPEED_GRAMMAR_HOST_NODE) || defined(TOKENSPEED_GRAMMAR_NPU_HOST_NODE)
     py::class_<Host, std::shared_ptr<Host>>(m, "Host")
         .def(py::init<std::shared_ptr<Filler>, uintptr_t, uintptr_t>())
         .def("add", &Host::Add)
@@ -644,7 +657,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 def load_grammar_host_ext() -> Any:
     """The JIT-compiled extension: ``Filler``, ``Batch``, ``Matcher`` and
-    ``Entries``, and on CUDA ``Host``, the host node. One build per process,
+    ``Entries``, and on CUDA/NPU ``Host``, the host node. One build per process,
     so its types mix."""
     global _ext
     if _ext is not None:
@@ -652,21 +665,29 @@ def load_grammar_host_ext() -> Any:
     with _ext_lock:
         if _ext is not None:
             return _ext
+        import fcntl
         import glob
         import os
+        from pathlib import Path
         import sys
 
         import torch
-        from torch.utils.cpp_extension import CUDA_HOME, load_inline
+        from torch.utils.cpp_extension import CUDA_HOME, _get_build_directory, load_inline
 
-        # The host node needs the CUDA runtime; elsewhere the build needs no GPU runtime.
-        host_node = torch.version.cuda is not None
+        # The host node needs the CUDA or Ascend NPU runtime; elsewhere no GPU runtime is needed.
+        cuda_host_node = torch.version.cuda is not None
+        npu_host_node = (
+            not cuda_host_node
+            and hasattr(torch, "npu")
+            and torch.npu.is_available()
+        )
 
         include_dirs = []
         library_dirs = []
         cflags = ["-O2"]
         ldflags = []
-        if host_node:
+        ext_name = "tokenspeed_grammar_host_ext"
+        if cuda_host_node:
             cuda_home = CUDA_HOME or os.environ.get("CUDA_HOME")
             if cuda_home:
                 inc = os.path.join(cuda_home, "include")
@@ -687,12 +708,56 @@ def load_grammar_host_ext() -> Any:
                 )
             cflags.append("-DTOKENSPEED_GRAMMAR_HOST_NODE")
             ldflags.append("-lcudart")
+        elif npu_host_node:
+            import torch_npu
 
-        _ext = load_inline(
-            name="tokenspeed_grammar_host_ext",
-            cpp_sources=[_CPP_SRC],
-            extra_cflags=cflags + [f"-I{d}" for d in include_dirs],
-            extra_ldflags=[f"-L{d}" for d in library_dirs] + ldflags,
-            verbose=False,
-        )
+            ext_name = "tokenspeed_grammar_host_npu_ext"
+            torch_lib = Path(torch.__file__).resolve().parent / "lib"
+            torch_npu_dir = Path(torch_npu.__file__).resolve().parent
+            toolkit = Path(
+                os.environ.get("ASCEND_HOME_PATH")
+                or os.environ.get("ASCEND_TOOLKIT_HOME")
+                or "/usr/local/Ascend/ascend-toolkit/latest"
+            )
+            torch_npu_lib = torch_npu_dir / "lib"
+            include_dirs.extend([str(torch_npu_dir / "include"), str(toolkit / "include")])
+            library_dirs.append(str(torch_npu_lib))
+            cflags.append("-DTOKENSPEED_GRAMMAR_NPU_HOST_NODE")
+            ldflags.extend(
+                [
+                    "-ltorch_npu",
+                    f"-Wl,-rpath,{torch_npu_lib}",
+                    f"-Wl,-rpath,{torch_lib}",
+                ]
+            )
+
+        if npu_host_node:
+            build_dir = Path(_get_build_directory(ext_name, verbose=False))
+            build_dir.mkdir(parents=True, exist_ok=True)
+            flock_path = build_dir.parent / f".{ext_name}.flock"
+            with open(flock_path, "a+") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    stale_baton = build_dir / "lock"
+                    if stale_baton.exists():
+                        stale_baton.unlink(missing_ok=True)
+                    _ext = load_inline(
+                        name=ext_name,
+                        cpp_sources=[_CPP_SRC],
+                        extra_cflags=cflags + [f"-I{d}" for d in include_dirs],
+                        extra_ldflags=[f"-L{d}" for d in library_dirs] + ldflags,
+                        build_directory=str(build_dir),
+                        with_cuda=False,
+                        verbose=False,
+                    )
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        else:
+            _ext = load_inline(
+                name=ext_name,
+                cpp_sources=[_CPP_SRC],
+                extra_cflags=cflags + [f"-I{d}" for d in include_dirs],
+                extra_ldflags=[f"-L{d}" for d in library_dirs] + ldflags,
+                verbose=False,
+            )
         return _ext

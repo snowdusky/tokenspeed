@@ -127,6 +127,7 @@ class BaseDrafter:
     # samples its candidate walk (sparse q over the selector's candidates).
     # Other block drafters propose a whole block greedily and leave this False.
     supports_speculative_sampling = False
+    supports_adaptive_verify: bool = False
     supports_dp_local_graph: bool = False
 
     # Whether the recorded q is DFlash2's sparse ``RuntimeStates.future_draft_q``
@@ -425,6 +426,17 @@ class BaseDrafter:
         device thread accepts another forward. Most drafters do not cache
         derived target weights and therefore need no action.
         """
+
+    def commit_proposals_to_future_map(
+        self, proposals: torch.Tensor, slots: torch.Tensor
+    ) -> bool:
+        """Optionally publish chain proposals and ready bits in one fused launch.
+
+        Return ``True`` when handled; return ``False`` (default) so the executor
+        falls back to standard ``future_input_map`` and ready-flag updates.
+        """
+        del proposals, slots
+        return False
 
     def idle_forward_global_num_tokens(
         self,

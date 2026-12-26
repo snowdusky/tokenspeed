@@ -128,6 +128,10 @@ def preserve_profile_tensors(tensors: Sequence[torch.Tensor]):
             tensor.copy_(snapshot)
 
 
+class StartupTimingError(ValueError):
+    """Collectively validated startup graph timing failure across host_group."""
+
+
 def measure_startup_graph(
     replay: Callable[[], None],
     prepare: Callable[[], None],
@@ -140,23 +144,24 @@ def measure_startup_graph(
     """Measure complete replay wall time before serving, aligned across ranks.
 
     Preparation and rank barriers are outside the interval. Replay includes
-    host policy, agreement and GPU submissions; synchronization includes their
-    GPU completion. This is a step cost, not an end-to-end request measurement.
+    host policy, agreement and device submissions; synchronization includes
+    their completion. This is a step cost, not an end-to-end request measurement.
     """
     if warmup < 0 or samples < 1:
         raise ValueError("invalid startup profiling sample counts")
-    if device.type != "cuda":
-        raise ValueError("startup graph profiling requires CUDA")
+    if device.type not in ("cuda", "npu"):
+        raise ValueError("startup graph profiling requires CUDA or NPU")
+    device_module = torch.get_device_module(device)
     measurements = []
-    with torch.cuda.device(device):
+    with device_module.device(device):
         for index in range(warmup + samples):
             prepare()
-            torch.cuda.synchronize(device)
+            device_module.synchronize(device)
             if host_group is not None:
                 torch.distributed.barrier(group=host_group)
             start = perf_counter()
             replay()
-            torch.cuda.synchronize(device)
+            device_module.synchronize(device)
             elapsed_ms = (perf_counter() - start) * 1000
             if index >= warmup:
                 measurements.append(elapsed_ms)
@@ -177,7 +182,7 @@ def measure_startup_graph(
                 elapsed, op=torch.distributed.ReduceOp.MAX, group=host_group
             )
         if not valid.item():
-            raise ValueError("non-finite or non-positive startup graph timing")
+            raise StartupTimingError("non-finite or non-positive startup graph timing")
         return tuple(elapsed.tolist())
 
 

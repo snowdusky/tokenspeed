@@ -247,10 +247,45 @@ def get_drafter_impl(
     """
     from tokenspeed.runtime.utils.env import global_server_args_dict
 
-    if (
-        global_server_args_dict.get("enable_dsv41_adaptive_dspark", False)
-        or global_server_args_dict["enable_dp_local_cuda_graph"]
-    ):
+    plugin_drafter = None
+    plugin = _PLUGIN_DRAFTERS.get(spec_algo)
+    if plugin is not None:
+        for model_cls, drafter_cls in plugin.scoped:
+            if _matches_model_scope(model, model_cls):
+                plugin_drafter = (
+                    drafter_cls.resolve()
+                    if isinstance(drafter_cls, ImportRef)
+                    else drafter_cls
+                )
+                break
+        if plugin_drafter is None and plugin.default is not None:
+            plugin_drafter = (
+                plugin.default.resolve()
+                if isinstance(plugin.default, ImportRef)
+                else plugin.default
+            )
+
+    adaptive = global_server_args_dict.get("enable_dsv41_adaptive_dspark", False)
+    dp_local = global_server_args_dict["enable_dp_local_cuda_graph"]
+    if adaptive or dp_local:
+        if plugin_drafter is not None:
+            plugin_admitted = (
+                spec_algo == "DSPARK"
+                and (
+                    not adaptive
+                    or getattr(plugin_drafter, "supports_adaptive_verify", False)
+                )
+                and (
+                    not dp_local
+                    or getattr(plugin_drafter, "supports_dp_local_graph", False)
+                )
+            )
+            if not plugin_admitted:
+                raise ValueError(
+                    "adaptive or local DP verification requires "
+                    "a compatible V4.1 DSpark drafter"
+                )
+            return plugin_drafter
         from tokenspeed.runtime.models.deepseek_v41_dspark import (
             DeepseekV41ForCausalLMDSpark,
         )
@@ -261,21 +296,8 @@ def get_drafter_impl(
                 "the native V4.1 DSpark model"
             )
 
-    plugin = _PLUGIN_DRAFTERS.get(spec_algo)
-    if plugin is not None:
-        for model_cls, drafter_cls in plugin.scoped:
-            if _matches_model_scope(model, model_cls):
-                return (
-                    drafter_cls.resolve()
-                    if isinstance(drafter_cls, ImportRef)
-                    else drafter_cls
-                )
-        if plugin.default is not None:
-            return (
-                plugin.default.resolve()
-                if isinstance(plugin.default, ImportRef)
-                else plugin.default
-            )
+    if plugin_drafter is not None:
+        return plugin_drafter
 
     validate_drafter_algorithm(spec_algo)
 

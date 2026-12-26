@@ -370,11 +370,17 @@ class ExpertLocationMetadata:
         physical = self.physical_load.to(device="cpu", dtype=torch.int64, copy=True)
         logical = self._logical_load(physical)
         self.reset_load()
-        return ExpertLoadSnapshot(
+        snapshot = ExpertLoadSnapshot(
             physical_count=physical,
             physical_to_logical_map=self.physical_to_logical_map_cpu.clone(),
             logical_count=logical,
         )
+        from tokenspeed.runtime.moe.eplb_hooks import active_eplb_hooks
+
+        for hooks in active_eplb_hooks():
+            if hooks.on_snapshot_load is not None:
+                hooks.on_snapshot_load(self, snapshot)
+        return snapshot
 
     # -------------------------------- placement queries ------------------------------
 
@@ -580,6 +586,10 @@ class ExpertLocationMetadata:
                 f"has {expected[0]} MoE layers of {expected[1]} routed experts."
             )
 
+        mapping = server_args.mapping
+        ep_rank_nodes = tuple(
+            rank // mapping.nprocs_per_node for rank in mapping.moe.ep_group
+        )
         physical_to_logical_map, logical_to_all_physical_map = compute_placement_maps(
             logical_count,
             num_physical_experts=num_physical_experts,
@@ -591,6 +601,7 @@ class ExpertLocationMetadata:
                 num_groups=num_groups,
                 num_nodes=num_nodes,
             ),
+            ep_rank_nodes=ep_rank_nodes,
         )
 
         return ExpertLocationMetadata._init_raw(
@@ -826,6 +837,19 @@ def compute_logical_to_rank_dispatch_physical_map(
     Returns:
         ``ep_rank``'s slice, int32 on ``logical_to_all_physical_map``'s device.
     """
+    from tokenspeed.runtime.moe.eplb_hooks import active_eplb_hooks
+
+    for hooks in active_eplb_hooks():
+        if hooks.compute_rank_dispatch is not None:
+            result = hooks.compute_rank_dispatch(
+                logical_to_all_physical_map=logical_to_all_physical_map,
+                num_physical_experts=num_physical_experts,
+                ep_rank_nodes=ep_rank_nodes,
+                ep_rank=ep_rank,
+                seed=seed,
+            )
+            if result is not None:
+                return result
     num_gpus = len(ep_rank_nodes)
     if num_gpus <= 0 or num_physical_experts % num_gpus:
         raise ValueError(

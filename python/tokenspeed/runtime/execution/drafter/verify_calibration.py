@@ -89,7 +89,8 @@ def calibration_source_fingerprint(roots: Sequence[Path]) -> str:
     Missing roots are an error, not a reusable empty software identity.
     """
     digest = hashlib.sha256()
-    for index, root in enumerate(roots):
+    for index, root_value in enumerate(roots):
+        root = Path(root_value).resolve()
         if not root.is_dir():
             raise ValueError(f"calibration source root does not exist: {root}")
         files = sorted(
@@ -97,7 +98,7 @@ def calibration_source_fingerprint(roots: Sequence[Path]) -> str:
             for path in root.rglob("*")
             if path.is_file()
             and (
-                path.suffix in (".py", ".so", ".h", ".cuh", ".cu")
+                path.suffix in (".py", ".so", ".h", ".cuh", ".cu", ".asc")
                 or path.name == "ts-host"
             )
         )
@@ -108,6 +109,9 @@ def calibration_source_fingerprint(roots: Sequence[Path]) -> str:
             if path.suffix == ".so" or path.name == "ts-host":
                 stat = path.stat()
                 digest.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode())
+                sidecar = path.with_name(f"{path.stem}.json")
+                if sidecar.is_file():
+                    digest.update(sidecar.read_bytes())
             else:
                 digest.update(path.read_bytes())
             digest.update(b"\0")

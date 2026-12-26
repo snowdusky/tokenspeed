@@ -1272,10 +1272,15 @@ class ServerArgs:
             "greedy",
             "flashinfer",
             "sonic",
+            "compact",
         ):
             raise ValueError(
                 "V4.1 adaptive verification requires DSPARK and greedy, "
-                "flashinfer, or sonic sampling"
+                "flashinfer, sonic, or compact sampling"
+            )
+        if self.sampling_backend == "compact" and self.mapping.attn.tp_size > 1:
+            raise ValueError(
+                "V4.1 adaptive verification with compact sampling requires attention TP1"
             )
         if self.sampling_backend == "flashinfer" and (
             not self.enable_speculative_sampling

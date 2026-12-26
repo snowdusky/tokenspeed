@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import time
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -344,6 +345,43 @@ class ForwardLogprobs:
         return ForwardLogprobs(**landed)
 
 
+_NPU_SYNC_POLL_INITIAL_S = 0.00005
+_NPU_SYNC_POLL_STEADY_S = 0.0001
+_NPU_SYNC_FAST_SPINS = 20
+
+
+def _is_npu_event(event: Any) -> bool:
+    return (
+        event is not None
+        and type(event).__module__.startswith("torch_npu")
+        and callable(getattr(event, "query", None))
+    )
+
+
+def _poll_npu_event(event: Any, timeout_s: float = 300.0) -> None:
+    """Poll aclrtQueryEventStatus to avoid CANN rtEventSynchronize livelock."""
+    if timeout_s <= 0:
+        raise ValueError(f"timeout_s must be positive, got {timeout_s}")
+    started = time.monotonic()
+    deadline = started + float(timeout_s)
+    spins = 0
+    while not event.query():
+        now = time.monotonic()
+        if now >= deadline:
+            elapsed = now - started
+            raise TimeoutError(
+                "Timed out waiting for NPU event after "
+                f"{elapsed:.3f}s (timeout={float(timeout_s):.3f}s, event={event!r})"
+            )
+        delay = (
+            _NPU_SYNC_POLL_INITIAL_S
+            if spins < _NPU_SYNC_FAST_SPINS
+            else _NPU_SYNC_POLL_STEADY_S
+        )
+        time.sleep(min(delay, max(0.0, deadline - now)))
+        spins += 1
+
+
 @dataclass
 class ModelExecutionResult:
     """
@@ -416,5 +454,11 @@ class ModelExecutionResult:
             )
         if self.copy_event is None:
             raise RuntimeError("copy_event is required before synchronizing results.")
-        self.copy_event.synchronize()
+        if _is_npu_event(self.copy_event):
+            _poll_npu_event(self.copy_event)
+        else:
+            self.copy_event.synchronize()
         self._synced = True
+
+
+ModelExecutionResult.sync._npu_poll_sync = True

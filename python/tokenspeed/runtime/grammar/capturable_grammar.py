@@ -117,35 +117,24 @@ def create_grammar_runtime(
     vocab_size: int,
     max_tokens_per_req: int,
     device: str,
+    is_npu: bool = False,
+    pp_size: int = 1,
 ) -> "CapturableGrammarExecutor | EagerGrammarBuffers | None":
     """Build the per-executor grammar runtime, or ``None`` when disabled.
 
-    CUDA gets :class:`CapturableGrammarExecutor` (cudaLaunchHostFunc on a side
-    stream so the xgrammar fill + H2D overlap with the forward, and is also
-    CUDA-graph-capturable); everything else gets :class:`EagerGrammarBuffers`
+    CUDA and single-stage Ascend NPU get :class:`CapturableGrammarExecutor`
+    (host-node callback on a side stream so xgrammar fill + H2D overlap with
+    the forward inside graphs); everything else gets :class:`EagerGrammarBuffers`
     (the same fill, before the forward). ``disable_capturable`` forces the
-    eager path on CUDA too, for parity-testing.
-
-    Args:
-        grammar_backend: Backend name from server args; ``"none"`` disables
-            grammar handling entirely.
-        disable_capturable: Force the eager fallback even on CUDA.
-        is_nvidia: Whether the current platform is an NVIDIA GPU.
-        max_bs: Maximum batch size the buffers must hold.
-        vocab_size: Vocabulary width of the bitmask rows.
-        max_tokens_per_req: Rows per request (spec-verify width, 1 otherwise).
-        device: Torch device for the buffers.
-
-    Returns:
-        The grammar runtime instance, or ``None`` when disabled.
+    eager path too, for parity-testing.
     """
     if grammar_backend == "none":
         return None
-    runtime_cls = (
-        CapturableGrammarExecutor
-        if is_nvidia and not disable_capturable
-        else EagerGrammarBuffers
-    )
+    effective_npu = is_npu or torch.device(device).type == "npu"
+    use_capturable = (
+        is_nvidia or (effective_npu and pp_size <= 1)
+    ) and not disable_capturable
+    runtime_cls = CapturableGrammarExecutor if use_capturable else EagerGrammarBuffers
     return runtime_cls(
         max_bs=max_bs,
         vocab_size=vocab_size,
@@ -162,37 +151,84 @@ class CapturableGrammarExecutor:
         max_bs: int,
         vocab_size: int,
         max_tokens_per_req: int = 1,
-        device: torch.device = torch.device("cuda"),
+        device: torch.device | str = torch.device("cuda"),
     ) -> None:
-
         self.max_bs = max_bs
         self.vocab_size = vocab_size
         self.max_tokens_per_req = max(1, max_tokens_per_req)
         self.bitmask_width = (vocab_size + 31) // 32
-        self.device = device
+        self._device_module = torch.get_device_module(device)
+        self._is_npu = torch.device(device).type == "npu"
+        self._bound_bitmask_rows: int | None = None
 
         n = self.max_tokens_per_req
         n_rows = max_bs * n
 
-        with torch.device(device):
-
-            self.bitmask = torch.full(
-                (n_rows, self.bitmask_width), -1, dtype=torch.int32
+        if self._is_npu:
+            with torch.inference_mode(False), self._device_module.device(device):
+                self.device = torch.device("npu", self._device_module.current_device())
+                self.bitmask = torch.full(
+                    (n_rows, self.bitmask_width),
+                    -1,
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                self.host_bitmask = torch.full(
+                    (n_rows, self.bitmask_width), -1, dtype=torch.int32, pin_memory=True
+                )
+                self.candidates = torch.zeros(
+                    (max_bs, n), dtype=torch.int32, pin_memory=True
+                )
+                self.output_tokens = torch.zeros(
+                    (n_rows,), dtype=torch.int32, pin_memory=True
+                )
+                self.accept_lengths = torch.zeros(
+                    (max_bs,), dtype=torch.int32, pin_memory=True
+                )
+                self.stream = self._device_module.Stream(device=self.device)
+                # Captured graphs retain slot 0. Eager steps alternate slots 1 and 2.
+                event = self._device_module.Event
+                self._fork_events = (event(), event(), event())
+                self._bitmask_events = (event(), event(), event())
+                self._sampled_events = (event(), event(), event())
+                self._post_sampler_events = (event(), event(), event())
+                self._active_slot = 2
+                self.fork_event = self._fork_events[0]
+                self.bitmask_event = self._bitmask_events[0]
+                self.sampled_event = self._sampled_events[0]
+                self.post_sampler_event = self._post_sampler_events[0]
+        else:
+            self.device = device
+            with torch.device(device):
+                self.bitmask = torch.full(
+                    (n_rows, self.bitmask_width), -1, dtype=torch.int32
+                )
+            # The host node fills this; the side stream copies it to ``bitmask``.
+            self.host_bitmask = torch.full(
+                (n_rows, self.bitmask_width), -1, dtype=torch.int32, pin_memory=True
             )
-
-        # The host node fills this; the side stream copies it to ``bitmask``.
-        self.host_bitmask = torch.full(
-            (n_rows, self.bitmask_width), -1, dtype=torch.int32, pin_memory=True
-        )
-
-        # Draft tokens for spec verify; col 0 is unused for non-spec.
-        self.candidates = torch.zeros((max_bs, n), dtype=torch.int32, pin_memory=True)
-
-        # Sampler output copied to pinned memory at the tail of each step.
-        # Read by the NEXT step's host node before its tail overwrites it (side stream).
-        self.output_tokens = torch.zeros((n_rows,), dtype=torch.int32, pin_memory=True)
-
-        self.accept_lengths = torch.zeros((max_bs,), dtype=torch.int32, pin_memory=True)
+            # Draft tokens for spec verify; col 0 is unused for non-spec.
+            self.candidates = torch.zeros(
+                (max_bs, n), dtype=torch.int32, pin_memory=True
+            )
+            # Sampler output copied to pinned memory at the tail of each step.
+            # Read by the NEXT step's host node before its tail overwrites it (side stream).
+            self.output_tokens = torch.zeros(
+                (n_rows,), dtype=torch.int32, pin_memory=True
+            )
+            self.accept_lengths = torch.zeros(
+                (max_bs,), dtype=torch.int32, pin_memory=True
+            )
+            self.stream = torch.cuda.Stream()
+            self.fork_event = torch.cuda.Event()
+            self.bitmask_event = torch.cuda.Event()
+            self.sampled_event = torch.cuda.Event()
+            self.post_sampler_event = torch.cuda.Event()
+            self._fork_events = (self.fork_event,)
+            self._bitmask_events = (self.bitmask_event,)
+            self._sampled_events = (self.sampled_event,)
+            self._post_sampler_events = (self.post_sampler_event,)
+            self._active_slot = 0
 
         ext = load_grammar_host_ext()
         filler = ext.Filler(
@@ -215,11 +251,9 @@ class CapturableGrammarExecutor:
             )
         )
 
-        self.stream = torch.cuda.Stream()
-        self.fork_event = torch.cuda.Event()
-        self.bitmask_event = torch.cuda.Event()
-        self.sampled_event = torch.cuda.Event()
-        self.post_sampler_event = torch.cuda.Event()
+    def _is_capturing(self) -> bool:
+        check = getattr(self._device_module, "is_current_stream_capturing", None)
+        return bool(check()) if callable(check) else False
 
     def add_batch(
         self,
@@ -266,6 +300,10 @@ class CapturableGrammarExecutor:
     def reset_state(self) -> None:
         """Drop the batches a capture added but never ran, and the batch a
         warmup run left as current."""
+        self._bound_bitmask_rows = None
+        if self._is_npu:
+            self._active_slot = 2
+            self.stream.synchronize()
         self.host.clear()
 
     def schedule_fill(
@@ -278,16 +316,49 @@ class CapturableGrammarExecutor:
 
         Main first copies verify candidates, then records fork_event. This
         keeps the D2H ahead of any in-place input packing on main. Side
-        stream: wait(fork_event) → host node → H2D bitmask → bitmask_event.
+        stream: wait(fork_event) -> host node -> H2D bitmask -> bitmask_event.
         Main rejoins via wait_bitmask before apply_mask; forward on main
         overlaps with the advance + fill on the side stream.
         """
+        slice_rows: int | None = None
         if input_ids_buf_slice is not None:
             bs = input_ids_buf_slice.shape[0] // self.max_tokens_per_req
             self.candidates[candidate_start : candidate_start + bs].copy_(
                 input_ids_buf_slice.view(bs, self.max_tokens_per_req),
                 non_blocking=True,
             )
+            slice_rows = (
+                candidate_start * self.max_tokens_per_req
+                + input_ids_buf_slice.shape[0]
+            )
+
+        if self._is_npu:
+            bounds = [
+                r for r in (self._bound_bitmask_rows, slice_rows) if r is not None
+            ]
+            rows = (
+                min(max(bounds), self.bitmask.shape[0])
+                if bounds
+                else self.bitmask.shape[0]
+            )
+            if self._is_capturing():
+                slot = 0
+            else:
+                self._active_slot = 2 if self._active_slot == 1 else 1
+                slot = self._active_slot
+            fork_event = self._fork_events[slot]
+            bitmask_event = self._bitmask_events[slot]
+            main_stream = self._device_module.current_stream(self.device)
+            fork_event.record(main_stream)
+            with (
+                self._device_module.device(self.device),
+                self._device_module.stream(self.stream),
+            ):
+                self.stream.wait_event(fork_event)
+                self.host.launch()
+                self.bitmask[:rows].copy_(self.host_bitmask[:rows], non_blocking=True)
+                bitmask_event.record(self.stream)
+            return
 
         self.fork_event.record()
 
@@ -300,6 +371,12 @@ class CapturableGrammarExecutor:
 
     def wait_bitmask(self) -> None:
         """Join the side stream on the main stream before apply_mask."""
+        if self._is_npu:
+            slot = 0 if self._is_capturing() else self._active_slot
+            self._device_module.current_stream(self.device).wait_event(
+                self._bitmask_events[slot]
+            )
+            return
         torch.cuda.current_stream().wait_event(self.bitmask_event)
 
     def schedule_post_sampler(
@@ -308,6 +385,24 @@ class CapturableGrammarExecutor:
         accept_lengths: torch.Tensor,
     ) -> None:
         """Side-stream D2H of sampler output into the pinned buffer."""
+        if self._is_npu:
+            slot = 0 if self._is_capturing() else self._active_slot
+            sampled_event = self._sampled_events[slot]
+            post_sampler_event = self._post_sampler_events[slot]
+            main_stream = self._device_module.current_stream(self.device)
+            sampled_event.record(main_stream)
+            with (
+                self._device_module.device(self.device),
+                self._device_module.stream(self.stream),
+            ):
+                self.stream.wait_event(sampled_event)
+                n = output_tokens.numel()
+                self.output_tokens[:n].copy_(output_tokens.flatten(), non_blocking=True)
+                m = accept_lengths.numel()
+                self.accept_lengths[:m].copy_(accept_lengths, non_blocking=True)
+                post_sampler_event.record(self.stream)
+            return
+
         self.sampled_event.record()
         with torch.cuda.stream(self.stream):
             torch.cuda.current_stream().wait_event(self.sampled_event)
@@ -321,6 +416,12 @@ class CapturableGrammarExecutor:
 
     def join_post_sampler(self) -> None:
         """Join schedule_post_sampler's copies on the main stream."""
+        if self._is_npu:
+            slot = 0 if self._is_capturing() else self._active_slot
+            self._device_module.current_stream(self.device).wait_event(
+                self._post_sampler_events[slot]
+            )
+            return
         torch.cuda.current_stream().wait_event(self.post_sampler_event)
 
 
@@ -430,6 +531,8 @@ def bind_grammar_mask_buf(
     n = runtime.max_tokens_per_req
     info.vocab_mask = runtime.bitmask[: bs * n] if spec else runtime.bitmask[:bs]
     info.apply_vocab_mask = get_apply_vocab_mask_func(grammar_backend)
+    if capturable is not None:
+        capturable._bound_bitmask_rows = info.vocab_mask.shape[0]
 
 
 GrammarRuntime = CapturableGrammarExecutor | EagerGrammarBuffers

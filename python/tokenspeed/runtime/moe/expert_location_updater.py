@@ -131,6 +131,13 @@ class ExpertLocationUpdater:
 
     def _reserve_staging(self) -> tuple[torch.Tensor, ...]:
         """One layer's worth of slot tensors; every layer must share their layout."""
+        from tokenspeed.runtime.moe.eplb_hooks import active_eplb_hooks
+
+        for hooks in active_eplb_hooks():
+            if hooks.reserve_staging is not None:
+                staged = hooks.reserve_staging(self)
+                if staged is not None:
+                    return staged
         if not self._weights_of_layer:
             raise ValueError("the model exposes no routed expert weights to rebalance")
         num_local = self._placement.num_local_physical_experts
@@ -173,6 +180,11 @@ class ExpertLocationUpdater:
 
     def prewarm(self) -> None:
         """Exchange one element with every peer so the first rebalance pays no channel setup."""
+        from tokenspeed.runtime.moe.eplb_hooks import active_eplb_hooks
+
+        for hooks in active_eplb_hooks():
+            if hooks.prewarm is not None and hooks.prewarm(self):
+                return
         ep_size = len(self._peer_ranks)
         if ep_size == 1:
             return
@@ -207,6 +219,13 @@ class ExpertLocationUpdater:
                 committed placement.
             moves_by_layer: This rank's ``SlotMoves`` per layer.
         """
+        from tokenspeed.runtime.moe.eplb_hooks import active_eplb_hooks
+
+        for hooks in active_eplb_hooks():
+            if hooks.apply is not None and hooks.apply(
+                self, layer_ids, new_rows, moves_by_layer
+            ):
+                return
         # The host side of the switch (inverse rows, valid counts, static map
         # rows) is derived once for the chunk; each layer then switches with
         # a few device copies right after its weights landed.

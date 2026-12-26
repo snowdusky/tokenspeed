@@ -890,7 +890,42 @@ class ForwardStepRunner:
         with self.memory_saver_adapter.named_region("runtime_states"):
             dist.barrier()
 
+    def _safe_reset_capturable_grammar(self) -> None:
+        capturable = self.capturable_grammar
+        if capturable is None:
+            return
+        try:
+            capturable.reset_state()
+        except Exception:
+            logger.warning(
+                "Failed to synchronize capturable grammar stream during error recovery",
+                exc_info=True,
+            )
+            host = getattr(capturable, "host", None)
+            if host is not None:
+                host.clear()
+
     def _capture_one(
+        self,
+        bs: int,
+        *,
+        observer: AbstractContextManager[None],
+        variant: str = CUDA_GRAPH_VARIANT_DEFAULT,
+    ):
+        global _is_capture_mode, _is_cuda_graph_phase
+        old_capture_mode = _is_capture_mode
+        old_graph_phase = _is_cuda_graph_phase
+        try:
+            return self._capture_one_impl(bs, observer=observer, variant=variant)
+        except BaseException:
+            _is_capture_mode = old_capture_mode
+            _is_cuda_graph_phase = old_graph_phase
+            if self.drafter is not None:
+                self.drafter.set_decode_graph_query_extent(None)
+            self._safe_reset_capturable_grammar()
+            raise
+
+    def _capture_one_impl(
         self,
         bs: int,
         *,
@@ -1205,6 +1240,9 @@ class ForwardStepRunner:
                     self.capturable_grammar.reset_state()
                 if self.sampling_backend is not None:
                     self.sampling_backend.reset_capture_state()
+        except BaseException:
+            self._safe_reset_capturable_grammar()
+            raise
         finally:
             _is_cuda_graph_phase = old_cuda_graph_phase
 
@@ -1258,7 +1296,7 @@ class ForwardStepRunner:
         try:
             yield prepare
         finally:
-            torch.cuda.synchronize(self.device)
+            self.device_module.synchronize(self.device)
             self._init_capture_metadata(bs)
 
     def _init_capture_metadata(self, bs: int, *, query_tokens: int | None = None):

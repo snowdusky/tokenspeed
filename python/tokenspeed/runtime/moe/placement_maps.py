@@ -31,6 +31,8 @@ functions here never touch a device.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 
 from tokenspeed.runtime.moe import eplb_algorithms
@@ -81,6 +83,7 @@ def compute_placement_maps(
     num_groups: int | None,
     num_nodes: int,
     algorithm: eplb_algorithms.EplbAlgorithm,
+    ep_rank_nodes: Sequence[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Derive a placement from a logical load with the EPLB algorithm, on the host.
 
@@ -112,6 +115,21 @@ def compute_placement_maps(
         raise ValueError(
             f"{num_physical_experts} physical experts do not divide over ep_size={ep_size}"
         )
+    from tokenspeed.runtime.moe.eplb_hooks import active_eplb_hooks
+
+    for hooks in active_eplb_hooks():
+        if hooks.compute_placement_maps is not None:
+            result = hooks.compute_placement_maps(
+                logical_count,
+                num_physical_experts=num_physical_experts,
+                ep_size=ep_size,
+                num_groups=num_groups,
+                num_nodes=num_nodes,
+                algorithm=algorithm,
+                ep_rank_nodes=ep_rank_nodes,
+            )
+            if result is not None:
+                return result
     num_logical_experts = logical_count.shape[1]
     physical_to_logical_map, logical_to_all_physical_map, _ = (
         eplb_algorithms.rebalance_experts(
