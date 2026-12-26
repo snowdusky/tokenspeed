@@ -45,6 +45,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(unix)]
+use std::{os::fd::AsRawFd, time::Instant};
+
 use serde_json::{json, Value};
 
 use crate::layout::{contract::Contract, route::validate_stage_fields};
@@ -57,6 +60,55 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often the accept loop checks for shutdown.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
+
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn wait_for_connection(listener: &TcpListener) -> std::io::Result<()> {
+    let mut pollfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let deadline = Instant::now() + ACCEPT_POLL;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(());
+        };
+        let timeout = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
+        pollfd.revents = 0;
+        // SAFETY: `pollfd` points to one initialized descriptor owned by the
+        // listener, and the call does not outlive either local value.
+        let result = unsafe { libc::poll(&mut pollfd, 1, timeout) };
+        if result == 0 {
+            return Ok(());
+        }
+        if result > 0 {
+            if (pollfd.revents & libc::POLLNVAL) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "bootstrap listener descriptor is invalid",
+                ));
+            }
+            if (pollfd.revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    format!("bootstrap listener poll error (revents={:#x})", pollfd.revents),
+                ));
+            }
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_for_connection(_: &TcpListener) -> std::io::Result<()> {
+    thread::sleep(ACCEPT_POLL);
+    Ok(())
+}
 
 /// What a source node registers besides its ranks' addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,7 +553,10 @@ impl BootstrapServer {
                                 }
                             }
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                                thread::sleep(ACCEPT_POLL);
+                                if let Err(error) = wait_for_connection(&listener) {
+                                    tracing::warn!(%error, "the bootstrap server failed to wait for accept readiness");
+                                    thread::sleep(ACCEPT_POLL);
+                                }
                             }
                             Err(error) => {
                                 tracing::warn!(%error, "the bootstrap server failed to accept");
@@ -631,6 +686,33 @@ mod tests {
         .unwrap();
         assert_ne!(first, version(&replacement));
         assert_ne!(second, version(&replacement));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_after_idle_without_waiting_for_the_poll_interval() {
+        let mut server = BootstrapServer::start(0, Registry::Addresses).unwrap();
+        // Enter the WouldBlock wait path once, then issue 4 sequential health
+        // requests; sleeping ACCEPT_POLL (50 ms) per idle cycle would exceed
+        // 3 * ACCEPT_POLL even under CI jitter, while poll(POLLIN) wakes
+        // immediately on each incoming connection.
+        thread::sleep(ACCEPT_POLL);
+        let started = Instant::now();
+        for _ in 0..4 {
+            let mut stream = TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            stream
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200"));
+        }
+        assert!(started.elapsed() < ACCEPT_POLL * 3);
+        server.close();
+        assert!(!http::healthy(&url(&server, "/health"), TIMEOUT, TIMEOUT));
     }
 
     fn layout(page_count: i64) -> String {
