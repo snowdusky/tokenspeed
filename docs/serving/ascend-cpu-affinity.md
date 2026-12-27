@@ -24,9 +24,13 @@ Before you configure worker affinity, prepare the deployment environment:
   container.
 - TokenSpeed partitions a restricted `taskset` or container cpuset; it never
   expands the allowed CPUs. When a container cpuset exposes mixed SMT widths
-  across physical cores (for example, host system cores reserved linearly),
-  TokenSpeed plans worker masks over the full-width physical cores and leaves
-  partial-SMT cores in the reserved pool.
+  across physical cores (for example, host system cores reserved linearly or
+  asymmetric per-NUMA slices), TokenSpeed prefers full-width physical cores and
+  leaves partial-SMT cores in the reserved pool; if full-width cores alone
+  cannot cover all workers on their local NUMA nodes (or yield fewer logical
+  CPUs per worker), it falls back to uniform single-thread-per-core placement
+  across all physical cores without sharing physical cores or crossing NUMA
+  nodes.
 - If you run independent launchers on the same host, assign them disjoint CPU
   sets as described in [Multiple engines on one
   host](#multiple-engines-on-one-host).

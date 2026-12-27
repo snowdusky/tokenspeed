@@ -220,32 +220,27 @@ def read_cpu_topology(
         ) from exc
 
 
-def plan_cpu_affinity(
-    cores: tuple[CpuCore, ...],
+def _plan_for_uniform_width(
+    orig_cores: tuple[CpuCore, ...],
     device_affinities: tuple[tuple[int, ...], ...],
     reserve_percent: int,
-) -> AffinityPlan:
-    """Maximize equal physical cores per worker without crossing NUMA nodes.
-
-    Empty device affinity means explicitly unsupported NPU locality: place by
-    host NUMA. Reserve whole physical cores globally, including their siblings.
-    Use every allowed SMT sibling of an assigned core. Never share a physical
-    core between workers, including when the container exposes only one sibling.
-    """
-    if not 0 <= reserve_percent < 100:
-        raise ValueError("NPU CPU reserve percent must be in [0, 100)")
-    if not device_affinities or not cores:
-        raise ValueError("CPU affinity requires at least one worker and physical core")
-    all_cpus = [cpu for core in cores for cpu in core.cpus]
-    if any(not core.cpus for core in cores) or len(set(all_cpus)) != len(all_cpus):
-        raise ValueError("Physical core groups must be nonempty and disjoint")
-    widths = {len(core.cpus) for core in cores}
-    if len(widths) > 1:
-        max_width = max(widths)
-        partial_cores = tuple(core for core in cores if len(core.cpus) < max_width)
-        cores = tuple(core for core in cores if len(core.cpus) == max_width)
-    else:
-        partial_cores = ()
+    width: int,
+) -> AffinityPlan | None:
+    """Plan equal physical cores at a single uniform SMT width."""
+    kept_indices = tuple(
+        i for i, core in enumerate(orig_cores) if len(core.cpus) >= width
+    )
+    if not kept_indices:
+        return None
+    excluded_cores = tuple(
+        core for core in orig_cores if len(core.cpus) < width
+    )
+    cores = tuple(
+        CpuCore(orig_cores[i].node, orig_cores[i].cpus[:width])
+        for i in kept_indices
+    )
+    # Prefer container-owned full-width cores over host-shared partial cores.
+    orig_widths = tuple(len(orig_cores[i].cpus) for i in kept_indices)
     worker_count = len(device_affinities)
     budget = len(cores) * (100 - reserve_percent) // 100
     node_ids = sorted({core.node for core in cores})
@@ -262,7 +257,15 @@ def plan_cpu_affinity(
         )
 
     eligible = [
-        {node: tuple(i for i in choice if cores[i].node == node) for node in node_ids}
+        {
+            node: tuple(
+                sorted(
+                    (i for i in choice if cores[i].node == node),
+                    key=lambda i: (-orig_widths[i], i),
+                )
+            )
+            for node in node_ids
+        }
         for choice in choices
     ]
     # Workers with the same eligible cores are interchangeable on a node.
@@ -355,16 +358,63 @@ def plan_cpu_affinity(
                 tuple(sorted(cpu for i in assignments[r] for cpu in choices[r][i]))
                 for r in range(worker_count)
             )
+            reserved = (
+                tuple(
+                    orig_cores[kept_indices[i]]
+                    for i in range(len(cores))
+                    if i not in used
+                )
+                + excluded_cores
+            )
             return AffinityPlan(
                 masks,
                 tuple(cores[assignments[r][0]].node for r in range(worker_count)),
                 count,
-                tuple(core for i, core in enumerate(cores) if i not in used)
-                + partial_cores,
+                reserved,
             )
+    return None
+
+
+def plan_cpu_affinity(
+    cores: tuple[CpuCore, ...],
+    device_affinities: tuple[tuple[int, ...], ...],
+    reserve_percent: int,
+) -> AffinityPlan:
+    """Maximize equal physical cores per worker without crossing NUMA nodes.
+
+    Empty device affinity means explicitly unsupported NPU locality: place by
+    host NUMA. Reserve whole physical cores globally, including their siblings.
+    Never share a physical core between workers, including when the container
+    exposes mixed SMT widths across NUMA nodes (falling back to a smaller
+    uniform SMT width when full-width cores alone cannot cover all workers or
+    yield strictly fewer logical CPUs per worker).
+    """
+    if not 0 <= reserve_percent < 100:
+        raise ValueError("NPU CPU reserve percent must be in [0, 100)")
+    if not device_affinities or not cores:
+        raise ValueError("CPU affinity requires at least one worker and physical core")
+    all_cpus = [cpu for core in cores for cpu in core.cpus]
+    if any(not core.cpus for core in cores) or len(set(all_cpus)) != len(all_cpus):
+        raise ValueError("Physical core groups must be nonempty and disjoint")
+    widths = sorted({len(core.cpus) for core in cores}, reverse=True)
+    best_plan: AffinityPlan | None = None
+    best_key = (-1, -1)
+    for width in widths:
+        candidate = _plan_for_uniform_width(
+            cores, device_affinities, reserve_percent, width
+        )
+        if candidate is None:
+            continue
+        key = (len(candidate.worker_cpus[0]), width)
+        if key > best_key:
+            best_plan = candidate
+            best_key = key
+    if best_plan is not None:
+        return best_plan
+    worker_count = len(device_affinities)
     partial_note = (
-        f" after excluding {len(partial_cores)} partial-SMT core(s)"
-        if partial_cores
+        f" across mixed SMT widths {sorted(widths)}"
+        if len(widths) > 1
         else ""
     )
     raise RuntimeError(
@@ -458,17 +508,25 @@ def prepare_worker_cpu_affinity(
             f"DCMI does not report CPU locality for NPUs {unsupported}; "
             "using balanced placement across the allowed host NUMA nodes"
         )
+    plan = plan_cpu_affinity(cores, device_affinities, reserve_percent)
     widths = {len(core.cpus) for core in cores}
     if len(widths) > 1:
         max_width = max(widths)
+        chosen_width = len(plan.worker_cpus[0]) // plan.cores_per_worker
         partial_count = sum(len(core.cpus) < max_width for core in cores)
-        logger.info(
-            f"Container cpuset exposes mixed SMT widths {sorted(widths)}; "
-            f"reserving {partial_count} partial-SMT physical core(s) outside "
-            f"worker masks and planning over {len(cores) - partial_count} "
-            f"full-width (SMT={max_width}) core(s)"
-        )
-    plan = plan_cpu_affinity(cores, device_affinities, reserve_percent)
+        if chosen_width == max_width:
+            logger.info(
+                f"Container cpuset exposes mixed SMT widths {sorted(widths)}; "
+                f"reserving {partial_count} partial-SMT physical core(s) outside "
+                f"worker masks and planning over {len(cores) - partial_count} "
+                f"full-width (SMT={max_width}) core(s)"
+            )
+        else:
+            logger.info(
+                f"Container cpuset exposes mixed SMT widths {sorted(widths)}; "
+                f"using uniform SMT={chosen_width} placement across {len(cores)} "
+                f"physical core(s) (preferring full-width cores for workers)"
+            )
     for device, node, cpus in zip(
         device_ids, plan.worker_nodes, plan.worker_cpus, strict=True
     ):

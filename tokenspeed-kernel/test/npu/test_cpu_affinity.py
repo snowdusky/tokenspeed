@@ -251,14 +251,63 @@ def test_mixed_smt_reserves_partial_cores_and_plans_full_cores():
     assert len(plan_8.reserved_cores) == 32
 
 
-def test_mixed_smt_fails_when_full_cores_are_insufficient():
-    cores = (CpuCore(0, (0, 1)), CpuCore(0, (2, 3))) + tuple(
-        CpuCore(0, (10 + i,)) for i in range(16)
+def test_mixed_smt_falls_back_to_uniform_smt1_on_asymmetric_numa_cpusets():
+    # Exact production Decode container cpuset (120 vCores on 192-thread dual-socket
+    # Xeon 8468V): NUMA 0 has 40 full SMT-2 cores (8..47, 104..143) + 8 partial
+    # SMT-1 cores (96..103); NUMA 1 has 0 full SMT-2 cores + 32 partial SMT-1
+    # cores (56..87). 16 NPUs split 8 on NUMA 0 and 8 on NUMA 1.
+    n0_full = tuple(CpuCore(0, (k, k + 96)) for k in range(8, 48))
+    n0_partial = tuple(CpuCore(0, (k,)) for k in range(96, 104))
+    n1_partial = tuple(CpuCore(1, (k,)) for k in range(56, 88))
+    cores = n0_full + n0_partial + n1_partial
+    numa0_mask = tuple(range(0, 48)) + tuple(range(96, 144))
+    numa1_mask = tuple(range(48, 96)) + tuple(range(144, 192))
+    devs = (numa0_mask,) * 8 + (numa1_mask,) * 8
+
+    plan = plan_cpu_affinity(cores, devs, 20)
+    assert plan.cores_per_worker == 4
+    assert plan.worker_nodes == (0,) * 8 + (1,) * 8
+    assert [len(cpus) for cpus in plan.worker_cpus] == [4] * 16
+    assert len(plan.reserved_cores) == 16
+    # Workers must not share any physical core, and NUMA 0 workers prefer
+    # container-owned full-width cores (8..47) over host-shared partial cores (96..103).
+    assigned = [cpu for cpus in plan.worker_cpus for cpu in cpus]
+    assert len(assigned) == len(set(assigned)) == 64
+    for core in cores:
+        owners = [r for r, cpus in enumerate(plan.worker_cpus) if set(core.cpus) & set(cpus)]
+        assert len(owners) <= 1
+    assert set(assigned).isdisjoint(cpu for core in plan.reserved_cores for cpu in core.cpus)
+    n0_assigned = {cpu for cpus in plan.worker_cpus[:8] for cpu in cpus}
+    assert n0_assigned.issubset(set(range(8, 48)))
+
+    # Severely unbalanced mixed 128-vCore cpuset (N0: 32x2+16x1, N1: 8x2+32x1):
+    # uniform SMT-1 (4 cores = 4 CPUs/worker) beats full-SMT-2 (1 core = 2 CPUs/worker).
+    unbalanced = (
+        tuple(CpuCore(0, (k, k + 96)) for k in range(8, 40))
+        + tuple(CpuCore(0, (k,)) for k in range(96, 104))
+        + tuple(CpuCore(0, (k,)) for k in range(136, 144))
+        + tuple(CpuCore(1, (k, k + 96)) for k in range(56, 64))
+        + tuple(CpuCore(1, (k,)) for k in range(64, 96))
     )
-    with pytest.raises(RuntimeError, match="partial-SMT"):
-        plan_cpu_affinity(cores, ((),) * 4, 20)
-    with pytest.raises(RuntimeError, match="partial-SMT"):
-        plan_cpu_affinity((CpuCore(0, (0, 1)), CpuCore(0, (2,))), ((),), 20)
+    plan_unbal = plan_cpu_affinity(unbalanced, devs, 20)
+    assert plan_unbal.cores_per_worker == 4
+    assert [len(cpus) for cpus in plan_unbal.worker_cpus] == [4] * 16
+
+    # Production Prefill 64-vCore cpuset (8-47 on NUMA 0, 56-79 on NUMA 1, 4+4 NPUs).
+    prefill_cores = tuple(CpuCore(0, (k,)) for k in range(8, 48)) + tuple(
+        CpuCore(1, (k,)) for k in range(56, 80)
+    )
+    prefill_plan = _check_plan(prefill_cores, (numa0_mask,) * 4 + (numa1_mask,) * 4, 20, 6)
+    assert [len(cpus) for cpus in prefill_plan.worker_cpus] == [6] * 8
+    assert len(prefill_plan.reserved_cores) == 16
+
+
+def test_mixed_smt_fails_when_total_physical_cores_are_insufficient():
+    cores = (CpuCore(0, (0, 1)), CpuCore(0, (2,)))
+    with pytest.raises(RuntimeError, match="mixed SMT widths"):
+        plan_cpu_affinity(cores, ((),) * 3, 20)
+    with pytest.raises(RuntimeError, match="Cannot give"):
+        plan_cpu_affinity((CpuCore(0, (0, 1)),), ((),), 20)
 
 
 def _sysfs(tmp_path):
