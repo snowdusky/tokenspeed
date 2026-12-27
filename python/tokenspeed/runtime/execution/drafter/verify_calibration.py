@@ -33,6 +33,7 @@ from pathlib import Path
 from statistics import median
 
 STARTUP_CONTEXT_ENDPOINTS = (8192, 32768, 131072, 524288)
+STARTUP_CONTEXT_ENDPOINTS_EXTENDED = (8192, 32768, 131072, 163840, 524288, 819200)
 STARTUP_WARMUP_REPLAYS = 2
 STARTUP_MEASURED_REPLAYS = 8
 
@@ -274,6 +275,270 @@ class VerifyCalibrationCache:
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w", dir=self.path.parent, prefix=".verify-", delete=False
+            ) as output:
+                temporary = Path(output.name)
+                json.dump(payload, output, allow_nan=False)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class TargetVerifyCalibration:
+    min_context: int
+    max_context: int
+    verify_width: int
+    variant: str
+    index_cols: int
+    target_step_ms: tuple[tuple[int, float], ...]
+    sample_count: int
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.min_context) is not int
+            or type(self.max_context) is not int
+            or self.min_context < 1
+            or self.max_context < self.min_context
+        ):
+            raise ValueError("invalid target calibration context range")
+        if type(self.verify_width) is not int or self.verify_width < 2:
+            raise ValueError("verify width must include an anchor and a draft token")
+        if type(self.variant) is not str or not self.variant:
+            raise ValueError("calibration variant must be a non-empty string")
+        if type(self.index_cols) is not int or self.index_cols < 1:
+            raise ValueError("index_cols must be a positive integer")
+        if type(self.sample_count) is not int or self.sample_count < 1:
+            raise ValueError("sample_count must be a positive integer")
+        if type(self.target_step_ms) is not tuple or not self.target_step_ms:
+            raise ValueError("target_step_ms must be a non-empty tuple")
+        seen: set[int] = set()
+        for pair in self.target_step_ms:
+            if type(pair) is not tuple or len(pair) != 2:
+                raise ValueError("target_step_ms entries must be (q, cost) tuples")
+            q, cost = pair
+            if type(q) is not int or q < 1 or q in seen:
+                raise ValueError("target capacities must be unique positive integers")
+            if not math.isfinite(cost) or cost <= 0:
+                raise ValueError("target step costs must be finite and positive")
+            seen.add(q)
+
+    def covers(
+        self, *, min_context: int, max_context: int, variant: str | None = None
+    ) -> bool:
+        return (
+            type(min_context) is int
+            and type(max_context) is int
+            and self.min_context <= min_context <= max_context <= self.max_context
+            and (variant is None or variant == self.variant)
+        )
+
+    def cost_map(self) -> dict[int, float]:
+        return dict(self.target_step_ms)
+
+    @classmethod
+    def measure(
+        cls,
+        *,
+        min_context: int,
+        max_context: int,
+        verify_width: int,
+        variant: str,
+        index_cols: int,
+        target_samples: Mapping[int, Sequence[float]],
+        minimum_samples: int = 1,
+    ) -> "TargetVerifyCalibration":
+        if type(minimum_samples) is not int or minimum_samples < 1:
+            raise ValueError("minimum_samples must be a positive integer")
+        if not isinstance(target_samples, Mapping) or not target_samples:
+            raise ValueError("target_samples must be a non-empty mapping")
+        if any(type(q) is not int or q < 1 for q in target_samples):
+            raise ValueError("target capacities must be positive integers")
+        reduced: list[tuple[int, float]] = []
+        counts: list[int] = []
+        for q, values in sorted(target_samples.items()):
+            if type(q) is not int or q < 1:
+                raise ValueError("target capacities must be positive integers")
+            if len(values) < minimum_samples:
+                raise ValueError("insufficient calibration samples")
+            if any(not math.isfinite(v) or v <= 0 for v in values):
+                raise ValueError("calibration samples must be finite and positive")
+            reduced.append((q, float(median(values))))
+            counts.append(len(values))
+        return cls(
+            min_context,
+            max_context,
+            verify_width,
+            variant,
+            index_cols,
+            tuple(reduced),
+            min(counts),
+        )
+
+
+@dataclass(frozen=True)
+class DraftVerifyCalibration:
+    verify_width: int
+    draft_step_ms: tuple[tuple[int, float], ...]
+    sample_count: int
+
+    def __post_init__(self) -> None:
+        if type(self.verify_width) is not int or self.verify_width < 2:
+            raise ValueError("verify width must include an anchor and a draft token")
+        if type(self.sample_count) is not int or self.sample_count < 1:
+            raise ValueError("sample_count must be a positive integer")
+        if type(self.draft_step_ms) is not tuple or not self.draft_step_ms:
+            raise ValueError("draft_step_ms must be a non-empty tuple")
+        seen: set[int] = set()
+        for pair in self.draft_step_ms:
+            if type(pair) is not tuple or len(pair) != 2:
+                raise ValueError("draft_step_ms entries must be (bs, cost) tuples")
+            batch_size, cost = pair
+            if type(batch_size) is not int or batch_size < 1 or batch_size in seen:
+                raise ValueError("draft batch sizes must be unique positive integers")
+            if not math.isfinite(cost) or cost <= 0:
+                raise ValueError("draft step costs must be finite and positive")
+            seen.add(batch_size)
+
+    def cost_for(self, bs: int) -> float | None:
+        return dict(self.draft_step_ms).get(bs)
+
+    def cost_map(self) -> dict[int, float]:
+        return dict(self.draft_step_ms)
+
+    @classmethod
+    def measure(
+        cls,
+        *,
+        verify_width: int,
+        draft_samples: Mapping[int, Sequence[float]],
+        minimum_samples: int = 1,
+    ) -> "DraftVerifyCalibration":
+        if type(minimum_samples) is not int or minimum_samples < 1:
+            raise ValueError("minimum_samples must be a positive integer")
+        if not isinstance(draft_samples, Mapping) or not draft_samples:
+            raise ValueError("draft_samples must be a non-empty mapping")
+        if any(type(bs) is not int or bs < 1 for bs in draft_samples):
+            raise ValueError("draft batch sizes must be positive integers")
+        reduced: list[tuple[int, float]] = []
+        counts: list[int] = []
+        for bs, values in sorted(draft_samples.items()):
+            if type(bs) is not int or bs < 1:
+                raise ValueError("draft batch sizes must be positive integers")
+            if len(values) < minimum_samples:
+                raise ValueError("insufficient calibration samples")
+            if any(not math.isfinite(v) or v <= 0 for v in values):
+                raise ValueError("calibration samples must be finite and positive")
+            reduced.append((bs, float(median(values))))
+            counts.append(len(values))
+        return cls(verify_width, tuple(reduced), min(counts))
+
+
+class SplitVerifyCalibrationCache:
+    """Atomic cache for split target and draft graph timing profiles."""
+
+    VERSION = 1
+
+    def __init__(self, directory: Path, *, identity: Mapping[str, object]):
+        if not identity:
+            raise ValueError("calibration cache requires a runtime identity")
+        identity_json = json.dumps(
+            identity, sort_keys=True, separators=(",", ":"), allow_nan=False
+        )
+        self.identity_sha256 = hashlib.sha256(identity_json.encode()).hexdigest()
+        self.path = directory / f"split-verify-{self.identity_sha256}.json"
+
+    @staticmethod
+    def _validate(
+        target_profiles: Sequence[TargetVerifyCalibration],
+        draft_profile: DraftVerifyCalibration | None = None,
+    ) -> None:
+        if not target_profiles:
+            raise ValueError("cannot cache empty target calibration")
+        for profile in target_profiles:
+            if not isinstance(profile, TargetVerifyCalibration):
+                raise ValueError("target_profiles must contain target calibrations")
+        if draft_profile is not None and not isinstance(
+            draft_profile, DraftVerifyCalibration
+        ):
+            raise ValueError("draft_profile must be a draft calibration")
+        for index, profile in enumerate(target_profiles):
+            for previous in target_profiles[:index]:
+                if (
+                    previous.variant == profile.variant
+                    and max(previous.min_context, profile.min_context)
+                    <= min(previous.max_context, profile.max_context)
+                ):
+                    raise ValueError("overlapping target calibration profiles")
+
+    def load(
+        self,
+    ) -> tuple[tuple[TargetVerifyCalibration, ...], DraftVerifyCalibration] | None:
+        try:
+            raw = json.loads(self.path.read_text())
+            if (
+                set(raw)
+                != {"version", "identity_sha256", "target_profiles", "draft_profile"}
+                or type(raw["version"]) is not int
+                or raw["version"] != self.VERSION
+                or raw["identity_sha256"] != self.identity_sha256
+                or not isinstance(raw["target_profiles"], list)
+                or not raw["target_profiles"]
+                or not isinstance(raw["draft_profile"], dict)
+            ):
+                return None
+            targets = tuple(
+                TargetVerifyCalibration(
+                    **{
+                        **item,
+                        "target_step_ms": tuple(
+                            tuple(pair) for pair in item["target_step_ms"]
+                        ),
+                    }
+                )
+                for item in raw["target_profiles"]
+            )
+            draft_item = raw["draft_profile"]
+            draft = DraftVerifyCalibration(
+                **{
+                    **draft_item,
+                    "draft_step_ms": tuple(
+                        tuple(pair) for pair in draft_item["draft_step_ms"]
+                    ),
+                }
+            )
+            self._validate(targets, draft)
+            return targets, draft
+        except (
+            OSError,
+            UnicodeError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OverflowError,
+            json.JSONDecodeError,
+        ):
+            return None
+
+    def save(
+        self,
+        target_profiles: Sequence[TargetVerifyCalibration],
+        draft_profile: DraftVerifyCalibration,
+    ) -> None:
+        self._validate(target_profiles, draft_profile)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "version": self.VERSION,
+            "identity_sha256": self.identity_sha256,
+            "target_profiles": [asdict(profile) for profile in target_profiles],
+            "draft_profile": asdict(draft_profile),
+        }
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=self.path.parent, prefix=".split-verify-", delete=False
             ) as output:
                 temporary = Path(output.name)
                 json.dump(payload, output, allow_nan=False)

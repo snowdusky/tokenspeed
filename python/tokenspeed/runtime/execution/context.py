@@ -205,6 +205,12 @@ class ForwardContext:
     # means the fixed output_layout.decode_width stride. Proposal/output
     # storage stays fixed-width even when the target queries are packed.
     decode_query_indptr: torch.Tensor | None = None
+    # Zero-copy packed target inputs used by split decode Graph1.  These are
+    # persistent drafter-owned views and deliberately do not alias the normal
+    # input buffers' restore path.
+    packed_input_ids: torch.Tensor | None = None
+    packed_positions: torch.Tensor | None = None
+    packed_ngram_kwargs: dict[str, torch.Tensor] | None = None
 
     # --- spec-decode draft (drafter-attached collaborators, per forward) ---
     # Set on the draft forwards that narrow verify-shaped rows to the

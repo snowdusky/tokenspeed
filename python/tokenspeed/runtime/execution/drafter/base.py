@@ -382,6 +382,93 @@ class BaseDrafter:
         """Physical target row capacities for one request-capacity bucket."""
         return (bs * self.spec_num_tokens,)
 
+    capture_bs: tuple[int, ...] | None = None
+
+    @property
+    def supports_split_decode_graphs(self) -> bool:
+        return False
+
+    @property
+    def draft_tokens_per_req(self) -> int:
+        """Draft tokens processed per request in split decode draft graphs."""
+        return max(1, int(self.spec_num_tokens) - 1)
+
+    def set_decode_capture_batch_sizes(self, batch_sizes: tuple[int, ...]) -> None:
+        """Notify the drafter of the runner's decode graph batch-size ladder."""
+        self.capture_bs = tuple(batch_sizes)
+
+    def decode_graph_target_query_capacities(
+        self, variant: str, max_bs: int
+    ) -> tuple[int, ...]:
+        del variant
+        return (int(max_bs) * int(self.spec_num_tokens),)
+
+    def decode_graph_target_request_capacity(
+        self, query_tokens: int, max_bs: int
+    ) -> int:
+        return min(int(query_tokens), int(max_bs))
+
+    def prepare_split_target_capture_layout(
+        self, *, target_req_bs: int, query_tokens: int
+    ) -> None:
+        self.prepare_decode_graph_token_capture_layout(
+            bs=target_req_bs, query_tokens=query_tokens
+        )
+
+    def prepare_draft_graph_capture_state(self, bs: int) -> None:
+        del bs
+
+    def finalize_target_graph_boundary(
+        self,
+        ctx: ForwardContext,
+        logits_output: LogitsProcessorOutput,
+        output_tokens: torch.Tensor,
+        accept_lengths: torch.Tensor,
+    ) -> None:
+        del ctx, logits_output, output_tokens, accept_lengths
+
+    def run_from_anchors(self, bs: int, ctx: ForwardContext) -> torch.Tensor:
+        del bs, ctx
+        raise NotImplementedError(
+            f"{type(self).__name__} does not implement split-graph run_from_anchors"
+        )
+
+    def capture_split_round_graphs(
+        self,
+        *,
+        target_shapes: Sequence[tuple[int, int]],
+        draft_batch_sizes: Sequence[int],
+        stream,
+        pool,
+    ) -> None:
+        del target_shapes, draft_batch_sizes, stream, pool
+
+    def prepare_split_decode_layout(
+        self,
+        ctx: ForwardContext,
+        *,
+        actual_bs: int,
+        draft_bs: int,
+        max_target_bs: int,
+    ) -> tuple[int, int]:
+        del ctx, actual_bs
+        q = int(draft_bs) * int(self.spec_num_tokens)
+        return q, self.decode_graph_target_request_capacity(q, max_target_bs)
+
+    def replay_split_decode_graphs(
+        self,
+        target_graph,
+        draft_graph,
+        *,
+        bs: int,
+        graph_bs: int,
+        target_req_bs: int,
+        query_tokens: int,
+    ) -> None:
+        del bs, graph_bs, target_req_bs, query_tokens
+        target_graph.replay()
+        draft_graph.replay()
+
     def prepare_decode_graph_token_layout(
         self, ctx: ForwardContext, *, actual_bs: int, padded_bs: int
     ) -> int:
