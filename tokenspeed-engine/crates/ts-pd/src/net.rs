@@ -26,7 +26,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{mpsc, Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex, Weak,
+    },
     time::Duration,
 };
 
@@ -78,6 +81,7 @@ pub enum SendError {
 struct Endpoint {
     outgoing: tokio::sync::mpsc::Sender<Message>,
     pending: Arc<Mutex<HashSet<Vec<Bytes>>>>,
+    connected_epoch: Arc<AtomicU64>,
 }
 
 type Endpoints = Mutex<HashMap<String, Endpoint>>;
@@ -88,6 +92,7 @@ struct EndpointLease {
     address: String,
     registry: Weak<Endpoints>,
     pending: Arc<Mutex<HashSet<Vec<Bytes>>>>,
+    connected_epoch: Arc<AtomicU64>,
 }
 
 impl EndpointLease {
@@ -127,6 +132,7 @@ impl EndpointLease {
 
 impl Drop for EndpointLease {
     fn drop(&mut self) {
+        self.connected_epoch.store(0, Ordering::Release);
         if let Some(registry) = self.registry.upgrade() {
             self.remove(&mut registry.lock().unwrap_or_else(|error| error.into_inner()));
         }
@@ -154,11 +160,33 @@ impl Drop for Message {
 async fn send_messages(
     lease: EndpointLease,
     mut queue: tokio::sync::mpsc::Receiver<Message>,
+    next_epoch: Arc<AtomicU64>,
     io_timeout: Duration,
     idle_timeout: Duration,
 ) {
-    let mut socket = None;
-    while let Some(message) = lease.next(&mut queue, idle_timeout).await {
+    let mut socket: Option<Connection> = None;
+    loop {
+        let message = match socket.as_ref() {
+            Some(push) => {
+                tokio::select! {
+                    biased;
+                    () = push.wait_closed() => {
+                        tracing::debug!(
+                            endpoint = lease.address,
+                            discarded = queue.len(),
+                            "PD peer closed its control socket; retiring endpoint"
+                        );
+                        queue.close();
+                        return;
+                    }
+                    message = lease.next(&mut queue, idle_timeout) => message,
+                }
+            }
+            None => lease.next(&mut queue, idle_timeout).await,
+        };
+        let Some(message) = message else {
+            return;
+        };
         if socket.is_none() {
             let connected = tokio::time::timeout(
                 io_timeout,
@@ -170,7 +198,11 @@ async fn send_messages(
             })
             .and_then(|connected| connected);
             match connected {
-                Ok(push) => socket = Some(push),
+                Ok(push) => {
+                    let epoch = next_epoch.fetch_add(1, Ordering::Relaxed);
+                    lease.connected_epoch.store(epoch, Ordering::Release);
+                    socket = Some(push);
+                }
                 Err(error) => {
                     tracing::warn!(
                         endpoint = lease.address,
@@ -212,11 +244,20 @@ async fn send_messages(
     }
 }
 
+fn endpoint_address(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("tcp://[{host}]:{port}")
+    } else {
+        format!("tcp://{host}:{port}")
+    }
+}
+
 /// The control sockets of one rank. Each destination has its own bounded
 /// FIFO and I/O task, so a failed peer cannot delay another endpoint.
 pub struct Sockets {
     runtime: Runtime,
     outgoing: Arc<Endpoints>,
+    next_epoch: Arc<AtomicU64>,
     io_timeout: Duration,
     idle_timeout: Duration,
     port: u16,
@@ -267,6 +308,7 @@ impl Sockets {
         Ok(Self {
             runtime,
             outgoing: Arc::new(Mutex::new(HashMap::new())),
+            next_epoch: Arc::new(AtomicU64::new(1)),
             io_timeout,
             idle_timeout,
             port,
@@ -276,6 +318,19 @@ impl Sockets {
     /// The PULL socket's port.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Live ZMTP connection generation for `(host, port)`, or `None` if no
+    /// active connection is currently established to that peer.
+    pub fn connection_epoch(&self, host: &str, port: u16) -> Option<u64> {
+        let address = endpoint_address(host, port);
+        let outgoing = self.outgoing.lock().unwrap_or_else(|e| e.into_inner());
+        let endpoint = outgoing.get(&address)?;
+        if endpoint.outgoing.is_closed() {
+            return None;
+        }
+        let epoch = endpoint.connected_epoch.load(Ordering::Acquire);
+        (epoch != 0).then_some(epoch)
     }
 
     /// Queue a message without waiting for network I/O or queue capacity.
@@ -301,11 +356,7 @@ impl Sockets {
         frames: Vec<Bytes>,
         coalesce: bool,
     ) -> Result<(), SendError> {
-        let address = if host.contains(':') && !host.starts_with('[') {
-            format!("tcp://[{host}]:{port}")
-        } else {
-            format!("tcp://{host}:{port}")
-        };
+        let address = endpoint_address(host, port);
         let mut outgoing = self.outgoing.lock().unwrap_or_else(|e| e.into_inner());
         if outgoing
             .get(&address)
@@ -316,20 +367,24 @@ impl Sockets {
         let endpoint = outgoing.entry(address.clone()).or_insert_with(|| {
             let (sender, receiver) = tokio::sync::mpsc::channel(OUTGOING_CAPACITY);
             let pending = Arc::new(Mutex::new(HashSet::new()));
+            let connected_epoch = Arc::new(AtomicU64::new(0));
             let lease = EndpointLease {
                 address: address.clone(),
                 registry: Arc::downgrade(&self.outgoing),
                 pending: pending.clone(),
+                connected_epoch: connected_epoch.clone(),
             };
             self.runtime.spawn(send_messages(
                 lease,
                 receiver,
+                self.next_epoch.clone(),
                 self.io_timeout,
                 self.idle_timeout,
             ));
             Endpoint {
                 outgoing: sender,
                 pending,
+                connected_epoch,
             }
         });
         let pending = if coalesce {

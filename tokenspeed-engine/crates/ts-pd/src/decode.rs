@@ -149,6 +149,12 @@ struct Cancellation {
     sent: Option<Instant>,
 }
 
+#[derive(Clone)]
+struct ConnectedTargets {
+    targets: Arc<Vec<Target>>,
+    epochs: Vec<u64>,
+}
+
 #[derive(Default)]
 struct State {
     /// Changes whenever the cache is restored, even if its address is reused.
@@ -171,13 +177,18 @@ struct State {
     /// manifest names that cache, and so the transfer engine of that time.
     attached_caches: HashMap<u64, String>,
     waiting_since: HashMap<u64, Instant>,
+    /// When one of the room's Prefill ranks last reported that it still
+    /// works toward the room's KV (`wire::prefill_progress_frames`): the
+    /// waits for the Prefill node restart there.
+    prefill_progress_at: HashMap<u64, Instant>,
     cancellations: HashMap<u64, Cancellation>,
     /// Bootstrap address -> the rooms reading from it.
     addr_rooms: HashMap<String, HashSet<u64>>,
     /// Bootstrap address -> its route; the addresses the heartbeat watches.
     routes: HashMap<String, (Option<String>, Arc<PrefillRoute>)>,
-    /// The routes every target acknowledged this cache's registration on.
-    connections: HashMap<ConnectionKey, Arc<Vec<Target>>>,
+    /// The routes every target acknowledged this cache's registration on,
+    /// paired with the live ZMTP connection epochs observed at registration.
+    connections: HashMap<ConnectionKey, ConnectedTargets>,
     /// The connected rooms whose Prefill node defers the decode allocation: the
     /// node was told of each, and its notice admits the room here.
     announced: HashSet<u64>,
@@ -228,6 +239,31 @@ impl State {
                     .get(&room)
                     .is_some_and(|notices| expected.is_subset(notices))
             })
+    }
+
+    /// Prefill rank `rank` still works toward `rooms`' KV: restart the waits
+    /// for it. Only a room's own Prefill ranks count, and only for a room
+    /// the loop still tracks.
+    fn note_prefill_progress(&mut self, rank: i64, rooms: &[u64], now: Instant) {
+        for &room in rooms {
+            if self.tracked.contains(&room)
+                && !self.cancellations.contains_key(&room)
+                && self
+                    .expected
+                    .get(&room)
+                    .is_some_and(|expected| expected.contains(&rank))
+            {
+                self.prefill_progress_at.insert(room, now);
+            }
+        }
+    }
+
+    /// When a wait for the Prefill node on `room` that began at `since`
+    /// last restarted: at the room's latest progress report, if later.
+    fn prefill_wait_start(&self, room: u64, since: Instant) -> Instant {
+        self.prefill_progress_at
+            .get(&room)
+            .map_or(since, |&at| at.max(since))
     }
 
     /// Apply one Prefill rank's report.
@@ -428,6 +464,7 @@ impl State {
         self.attached_caches.remove(&room);
         self.admissions.remove(&room);
         self.waiting_since.remove(&room);
+        self.prefill_progress_at.remove(&room);
         self.cancellations.remove(&room);
         self.announced.remove(&room);
         self.notices.remove(&room);
@@ -675,16 +712,68 @@ impl Shared {
         }
     }
 
-    /// Revalidate before attaching a new room: a healthy address may be a new P.
-    fn route(&self, addr: &str, expected: Option<&str>) -> Result<Arc<PrefillRoute>, String> {
-        let info = http::get_text(
+    fn targets_live(&self, entry: &ConnectedTargets) -> bool {
+        entry.targets.len() == entry.epochs.len()
+            && entry
+                .targets
+                .iter()
+                .zip(&entry.epochs)
+                .all(|(target, &epoch)| {
+                    self.transport
+                        .sockets
+                        .connection_epoch(&target.host, target.port)
+                        == Some(epoch)
+                })
+    }
+
+    fn target_epochs(&self, targets: &[Target]) -> Option<Vec<u64>> {
+        targets
+            .iter()
+            .map(|target| {
+                self.transport
+                    .sockets
+                    .connection_epoch(&target.host, target.port)
+            })
+            .collect()
+    }
+
+    /// Revalidate against the bootstrap server over the pooled keep-alive
+    /// HTTP/1.1 connection using conditional `If-None-Match`: a `304 Not
+    /// Modified` proves the cached route is still authoritative with zero JSON
+    /// serialization/parsing, while a replacement P at the same address (even
+    /// while the old P drains) immediately returns `200 OK` with a new
+    /// `route_version` and evicts stale connections.
+    fn fetch_route(
+        &self,
+        addr: &str,
+        expected: Option<&str>,
+    ) -> Result<(Option<String>, Arc<PrefillRoute>), String> {
+        let cached = {
+            let state = self.state();
+            state
+                .routes
+                .get(addr)
+                .and_then(|(version, route)| {
+                    let version = version.as_ref()?;
+                    if expected.is_some_and(|exp| exp != version.as_str()) {
+                        return None;
+                    }
+                    Some((version.clone(), route.clone()))
+                })
+        };
+        let maybe_info = http::get_text_if_changed(
             &format!("http://{addr}/route?engine_rank=-1&target_dp_group=-1"),
+            cached.as_ref().map(|(v, _)| v.as_str()),
             LOOKUP_TIMEOUT,
         )
         .map_err(|error| {
-            tracing::error!(addr, error, "cannot fetch the prefill parallel info");
+            tracing::error!(addr, %error, "cannot fetch the prefill parallel info");
             format!("Could not fetch prefill parallel info from bootstrap_addr: {addr}")
         })?;
+        let Some(info) = maybe_info else {
+            let (version, route) = cached.expect("304 only when If-None-Match was sent");
+            return Ok((Some(version), route));
+        };
         let description: serde_json::Value = serde_json::from_str(&info)
             .map_err(|error| format!("invalid prefill route: {error}"))?;
         let version = description["route_version"].as_str().map(str::to_owned);
@@ -695,7 +784,7 @@ impl Shared {
             let state = self.state();
             if let Some((known_version, route)) = state.routes.get(addr) {
                 if version.is_some() && *known_version == version {
-                    return Ok(route.clone());
+                    return Ok((version, route.clone()));
                 }
             }
         }
@@ -710,15 +799,25 @@ impl Shared {
             .retain(|(connected, _, _), _| connected != addr);
         state
             .routes
-            .insert(addr.to_owned(), (version, route.clone()));
-        Ok(route)
+            .insert(addr.to_owned(), (version.clone(), route.clone()));
+        Ok((version, route))
     }
 
     /// Connect a room to its Prefill ranks:
-    /// look up the route, register with its ranks the first time the route
-    /// is used (recording the route once every rank acknowledged), and mark
-    /// the room bootstrapped.
+    /// validate the cached route version via conditional Keep-Alive GET /route
+    /// (304 Not Modified on steady state), check that every target's ZMTP
+    /// connection epoch is still live, and register replacement ranks on change.
     fn connect(&self, room: u64, addr: &str, expected: Option<&str>) -> Result<(), String> {
+        self.connect_with_retry(room, addr, expected, false)
+    }
+
+    fn connect_with_retry(
+        &self,
+        room: u64,
+        addr: &str,
+        expected: Option<&str>,
+        retried: bool,
+    ) -> Result<(), String> {
         let started = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
         let cache_id = {
             let state = self
@@ -730,7 +829,7 @@ impl Shared {
             }
             state.cache_id.clone()
         };
-        let route = self.route(addr, expected)?;
+        let (route_version, route) = self.fetch_route(addr, expected)?;
         if let Some(started) = started {
             tracing::debug!(
                 room,
@@ -741,15 +840,26 @@ impl Shared {
         }
         let dp_group = room % route.prefill_dp_size.max(1) as u64;
         let key: ConnectionKey = (addr.to_owned(), dp_group, route.target_tp_ranks.clone());
-        let known = self.state().connections.get(&key).cloned();
+        let known = {
+            let mut state = self.state();
+            match state.connections.get(&key) {
+                Some(entry) if self.targets_live(entry) => Some(entry.targets.clone()),
+                Some(_) => {
+                    state.connections.remove(&key);
+                    None
+                }
+                None => None,
+            }
+        };
         let targets = match known {
             Some(targets) => targets,
             None => {
                 let mut targets = Vec::with_capacity(route.target_tp_ranks.len());
                 // Bind each lookup to the same generation even if a P rank restarts
                 // between the parallel-info read and the final target lookup.
-                let version_query =
-                    expected.map_or(String::new(), |v| format!("&route_version={v}"));
+                let version_query = expected
+                    .or(route_version.as_deref())
+                    .map_or(String::new(), |v| format!("&route_version={v}"));
                 for &rank in &route.target_tp_ranks {
                     // A retired worker only finishes the HTTP call already
                     // in progress; do not start another lookup for an ended room.
@@ -763,16 +873,34 @@ impl Shared {
                             self.engine_rank
                         )
                     };
-                    let body = http::get_text(
+                    let body = match http::get_text_with_status(
                         &format!(
                             "http://{addr}/route?engine_rank={rank}&target_dp_group={dp_group}{version_query}"
                         ),
                         LOOKUP_TIMEOUT,
-                    )
-                    .map_err(|error| {
-                        tracing::error!(addr, rank, error, "cannot fetch a prefill rank");
-                        lookup_failed()
-                    })?;
+                    ) {
+                        Ok(body) => body,
+                        Err(error)
+                            if error.status == Some(409) && !retried && expected.is_none() =>
+                        {
+                            tracing::info!(
+                                addr,
+                                rank,
+                                "prefill route version changed during rank lookup; refreshing route"
+                            );
+                            let mut state = self.state();
+                            state.routes.remove(addr);
+                            state
+                                .connections
+                                .retain(|(connected, _, _), _| connected != &addr);
+                            drop(state);
+                            return self.connect_with_retry(room, addr, expected, true);
+                        }
+                        Err(error) => {
+                            tracing::error!(addr, rank, %error, "cannot fetch a prefill rank");
+                            return Err(lookup_failed());
+                        }
+                    };
                     let info: serde_json::Value =
                         serde_json::from_str(&body).map_err(|_| lookup_failed())?;
                     let host = info["rank_ip"].as_str().ok_or_else(lookup_failed)?;
@@ -800,19 +928,32 @@ impl Shared {
             // The transfer engine is being or was replaced: connect again,
             // registering the new cache.
             drop(state);
-            return self.connect(room, addr, expected);
+            return self.connect_with_retry(room, addr, expected, retried);
         }
-        if !state.connections.contains_key(&key) {
+        let needs_register = !state
+            .connections
+            .get(&key)
+            .is_some_and(|entry| self.targets_live(entry));
+        if needs_register {
+            state.connections.remove(&key);
             state = match self.register(state, room, &targets)? {
                 Some(state) => state,
                 // The transfer engine is being or was replaced: a room still
                 // waiting connects again, registering the new cache.
                 None if self.state().awaiting_connection(room) => {
-                    return self.connect(room, addr, expected)
+                    return self.connect_with_retry(room, addr, expected, retried)
                 }
                 None => return Ok(()),
             };
-            state.connections.insert(key, targets.clone());
+            if let Some(epochs) = self.target_epochs(&targets) {
+                state.connections.insert(
+                    key,
+                    ConnectedTargets {
+                        targets: targets.clone(),
+                        epochs,
+                    },
+                );
+            }
         }
         if state.attach(room, addr, &route, targets.clone()) {
             tracing::debug!(
@@ -1052,14 +1193,31 @@ impl Shared {
             };
             for addr in addrs {
                 let count = failures.entry(addr.clone()).or_insert(0);
-                if http::healthy(
+                if let Some(live_version) = http::health_route_version(
                     &format!("http://{addr}/health"),
                     Duration::from_secs(2),
                     Duration::from_secs(3),
                 ) {
                     *count = 0;
-                    // Drop the rooms that ended.
+                    // Drop the rooms that ended and evict cached routes/connections
+                    // when the bootstrap server reports a new generation.
                     let mut state = self.state();
+                    if let Some(live_version) = live_version {
+                        let stale = state.routes.get(&addr).is_some_and(|(known, _)| {
+                            known.as_deref() != Some(live_version.as_str())
+                        });
+                        if stale {
+                            tracing::info!(
+                                addr,
+                                live_version,
+                                "prefill route version changed on health check; invalidating cached route"
+                            );
+                            state.routes.remove(&addr);
+                            state
+                                .connections
+                                .retain(|(connected, _, _), _| connected != &addr);
+                        }
+                    }
                     let State {
                         rooms, addr_rooms, ..
                     } = &mut *state;
@@ -1423,12 +1581,73 @@ pub struct DecodePeer {
     active_rooms: HashMap<u64, String>,
     timeout_logged: bool,
     drain_logged_at: Option<Instant>,
+    /// When the scheduling loop last reported its rooms waiting for
+    /// admission to their Prefill ranks ([`DecodePeer::report_waiting`]).
+    waiting_reported_at: Option<Instant>,
 }
 
 impl DecodePeer {
+    /// Tell each room's Prefill ranks, at most every
+    /// [`crate::PROGRESS_REPORT_INTERVAL`], that this rank still holds the
+    /// rooms connected to them whose destination it has not allocated yet:
+    /// their requests wait in this node's admission queue, and the Prefill
+    /// ranks' bootstrap clocks restart at the report. A room announced to a
+    /// deferring Prefill node is reported only once its notices arrived:
+    /// before that the Prefill node waits for nothing from here. The report
+    /// goes out from the scheduling loop, so it stops when the loop does.
+    fn report_waiting(&mut self, now: Instant) {
+        if self
+            .waiting_reported_at
+            .is_some_and(|at| now - at < crate::PROGRESS_REPORT_INTERVAL)
+        {
+            return;
+        }
+        self.waiting_reported_at = Some(now);
+        let mut reports: BTreeMap<(String, u16, String), Vec<u64>> = BTreeMap::new();
+        {
+            let state = self.shared.state();
+            for rid in &self.order {
+                let receiver = &self.receivers[rid];
+                let room = receiver.room;
+                if receiver.concluded.is_some()
+                    || state.rooms.get(room) != Some(TransferPoll::Bootstrapped)
+                    || state.cancellations.contains_key(&room)
+                    || state.awaiting_notice(room)
+                {
+                    continue;
+                }
+                let (Some(targets), Some(cache_id)) =
+                    (state.targets.get(&room), state.attached_caches.get(&room))
+                else {
+                    continue;
+                };
+                for target in targets.iter() {
+                    reports
+                        .entry((target.host.clone(), target.port, cache_id.clone()))
+                        .or_default()
+                        .push(room);
+                }
+            }
+        }
+        for ((host, port, cache_id), rooms) in reports {
+            for rooms in rooms.chunks(wire::MAX_REPORT_ROOMS) {
+                // A full queue drops this report; the next one repeats it.
+                let _ = self.shared.transport.sockets.send_coalesced(
+                    &host,
+                    port,
+                    wire::decode_waiting_frames(&cache_id, rooms),
+                );
+            }
+        }
+    }
+
     /// Start the transfer engine, register the cache, open the status
     /// socket and start the threads.
     pub fn start(config: DecodeConfig) -> Result<(Self, DecodeOutbox), StartError> {
+        crate::warn_if_shorter_than_reports(
+            "TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT",
+            config.waiting_timeout,
+        );
         let layout = Contract::from_wire(&config.layout)?;
         let cache_id = crate::new_instance_id().map_err(StartError::CacheIdentity)?;
         let (incoming, messages) = mpsc::channel::<Vec<bytes::Bytes>>();
@@ -1477,6 +1696,12 @@ impl DecodePeer {
                                 Err(error) => tracing::error!(%error, "rejecting a malformed cancellation acknowledgment"),
                             }
                         }
+                        Ok(frames) if wire::is_prefill_progress(&frames) => {
+                            match wire::prefill_progress(&frames) {
+                                Ok((rank, rooms)) => shared.state().note_prefill_progress(rank, &rooms, Instant::now()),
+                                Err(error) => tracing::error!(%error, "rejecting a malformed Prefill progress report"),
+                            }
+                        }
                         Ok(frames) => match StatusMessage::from_frames(&frames) {
                             Ok(message) => {
                                 tracing::debug!(room = message.room, status = ?message.status, "status");
@@ -1521,6 +1746,7 @@ impl DecodePeer {
                 active_rooms: HashMap::new(),
                 timeout_logged: false,
                 drain_logged_at: None,
+                waiting_reported_at: None,
             },
             outbox,
         ))
@@ -1683,6 +1909,15 @@ impl TransferPeer for DecodePeer {
                 if !awaiting_notice && state.announced.contains(&receiver.room) {
                     receiver.noticed.get_or_insert(now);
                 }
+                // Until its notices arrive, an announced room waits for the
+                // Prefill node's queue and computation, restarted by its
+                // progress reports. After them, and from registration under
+                // early allocation, it waits for this node's own admission.
+                let admission_since = if awaiting_notice {
+                    state.prefill_wait_start(receiver.room, receiver.started)
+                } else {
+                    receiver.noticed.unwrap_or(receiver.started)
+                };
                 let poll = match receiver.concluded {
                     Some(poll) => poll,
                     None => match state
@@ -1695,8 +1930,7 @@ impl TransferPeer for DecodePeer {
                             status
                         }
                         TransferPoll::Bootstrapping | TransferPoll::Bootstrapped
-                            if now - receiver.noticed.unwrap_or(receiver.started)
-                                >= self.waiting_timeout =>
+                            if now - admission_since >= self.waiting_timeout =>
                         {
                             state.rooms.record_failure(
                                 receiver.room,
@@ -1709,19 +1943,23 @@ impl TransferPeer for DecodePeer {
                             TransferPoll::Failed
                         }
                         TransferPoll::WaitingForInput => {
+                            // The Prefill node's queue, computation and
+                            // transfer: restarted by its progress reports,
+                            // which stop once the transfer starts.
                             let waited = state
                                 .waiting_since
                                 .get(&receiver.room)
-                                .map(|since| now - *since);
+                                .map(|&since| now - state.prefill_wait_start(receiver.room, since));
                             match waited {
                                 Some(waited) if waited >= self.waiting_timeout => {
                                     if !self.timeout_logged {
                                         self.timeout_logged = true;
                                         tracing::warn!(
                                             "Some requests never received their KV after \
-                                             bootstrapping. Raise \
-                                             TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT if a \
-                                             longer TTFT is acceptable."
+                                             bootstrapping, and their Prefill ranks stopped \
+                                             reporting progress on them. \
+                                             TOKENSPEED_DISAGGREGATION_WAITING_TIMEOUT bounds \
+                                             that silence and the transfer itself."
                                         );
                                     }
                                     state.rooms.record_failure(
@@ -1901,6 +2139,7 @@ impl TransferPeer for DecodePeer {
                 .transport
                 .report_retirement_stall("pd_receive", &stalled);
         }
+        self.report_waiting(now);
         Ok(events)
     }
 
@@ -2202,9 +2441,13 @@ mod tests {
         let mut state = State::default();
         for (room, addr) in [(1, "host:80"), (2, "host:8000")] {
             connected(&mut state, room, addr);
-            state
-                .connections
-                .insert((addr.to_owned(), 0, vec![0, 1]), Arc::new(Vec::new()));
+            state.connections.insert(
+                (addr.to_owned(), 0, vec![0, 1]),
+                ConnectedTargets {
+                    targets: Arc::new(Vec::new()),
+                    epochs: Vec::new(),
+                },
+            );
         }
         assert_eq!(state.lose_node("host:80"), 1);
         assert_eq!(state.rooms.get(1), Some(TransferPoll::Failed));

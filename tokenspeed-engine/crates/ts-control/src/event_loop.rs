@@ -553,6 +553,15 @@ pub trait Frontend {
 
     /// Send a control operation's reply.
     fn reply(&mut self, output: ControlOutput);
+
+    /// Attach a peer-collective wake signal so idle DP ranks leave their
+    /// frontend wait as soon as any sibling rank starts `dp_round`.
+    fn attach_peer_wake(
+        &mut self,
+        _pending: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
 }
 
 /// A rank that does not own a frontend: the replica's members other than
@@ -577,6 +586,14 @@ impl<F: Frontend> Frontend for Option<F> {
         if let Some(frontend) = self {
             frontend.reply(output);
         }
+    }
+
+    fn attach_peer_wake(
+        &mut self,
+        pending: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.as_mut()
+            .and_then(|frontend| frontend.attach_peer_wake(pending))
     }
 }
 
@@ -937,7 +954,7 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             });
         let replay_fences_required = data_plane.replay_retirement_enabled();
         let replay_retirements = replay_fences_required.then(ReplayRetirements::default);
-        Self {
+        let mut event_loop = Self {
             forward_health: None,
             startup_origin: false,
             stopping: false,
@@ -999,7 +1016,14 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
             dp_wants_prefill: Vec::new(),
             dp_has_decode_work: Vec::new(),
             epd_copies_pending: false,
+        };
+        if event_loop.owns_frontend() && event_loop.ranks.dp.is_some() {
+            let pending = event_loop.ranks.mesh.pending_frames_counter();
+            if let Some(wake) = event_loop.frontend.attach_peer_wake(pending) {
+                event_loop.ranks.mesh.set_wake_hook(wake);
+            }
         }
+        event_loop
     }
 
     /// Publish this rank's progress to its transport. The host enters serving
@@ -1555,7 +1579,8 @@ impl<D: DataPlane, F: Frontend> EventLoop<D, F> {
         let received = if self.owns_frontend() {
             let wait = (submitted.is_empty()
                 && (self.idle() || self.waiting_for_embeddings())
-                && self.dp_idle)
+                && self.dp_idle
+                && !self.ranks.mesh.has_pending_frames())
                 .then(|| {
                     self.health
                         .as_ref()

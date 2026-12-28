@@ -38,7 +38,10 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    sync::{mpsc, Arc},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -289,10 +292,112 @@ struct Retry {
     asker: Asker,
 }
 
+#[derive(Default)]
+struct QueueState {
+    queue: VecDeque<EngineRequest>,
+    disconnected: bool,
+    peer_pending: Option<Arc<AtomicUsize>>,
+}
+
+struct RequestQueue {
+    state: Mutex<QueueState>,
+    condvar: Condvar,
+}
+
+impl RequestQueue {
+    fn new() -> (RequestSender, Arc<Self>) {
+        let queue = Arc::new(Self {
+            state: Mutex::new(QueueState::default()),
+            condvar: Condvar::new(),
+        });
+        (RequestSender { queue: queue.clone() }, queue)
+    }
+
+    fn peer_ready(state: &QueueState) -> bool {
+        state
+            .peer_pending
+            .as_ref()
+            .is_some_and(|pending| pending.load(Ordering::SeqCst) > 0)
+    }
+
+    fn receive(&self, wait: Option<Duration>) -> (Vec<EngineRequest>, bool) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.queue.is_empty() && !state.disconnected && !Self::peer_ready(&state) {
+            if let Some(timeout) = wait.filter(|timeout| !timeout.is_zero()) {
+                let deadline = Instant::now() + timeout;
+                while state.queue.is_empty() && !state.disconnected && !Self::peer_ready(&state) {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (next, result) = self
+                        .condvar
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(|error| error.into_inner());
+                    state = next;
+                    if result.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+        let received: Vec<EngineRequest> = state.queue.drain(..).collect();
+        let disconnected = received.is_empty() && state.disconnected;
+        (received, disconnected)
+    }
+
+    fn attach_peer_wake(self: &Arc<Self>, pending: Arc<AtomicUsize>) -> Arc<dyn Fn() + Send + Sync> {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.peer_pending = Some(pending);
+            self.condvar.notify_all();
+        }
+        let queue = self.clone();
+        Arc::new(move || {
+            let _guard = queue
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            queue.condvar.notify_all();
+        })
+    }
+}
+
+struct RequestSender {
+    queue: Arc<RequestQueue>,
+}
+
+impl RequestSender {
+    fn send(&self, request: EngineRequest) -> Result<(), EngineRequest> {
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if state.disconnected {
+            return Err(request);
+        }
+        state.queue.push_back(request);
+        self.queue.condvar.notify_one();
+        Ok(())
+    }
+}
+
+impl Drop for RequestSender {
+    fn drop(&mut self) {
+        let mut state = self
+            .queue
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.disconnected = true;
+        self.queue.condvar.notify_all();
+    }
+}
+
 /// A connected engine's request and output channels.
 pub struct EngineTransport {
     engine_index: u16,
-    requests: mpsc::Receiver<EngineRequest>,
+    requests: Arc<RequestQueue>,
     /// The input socket closed: the frontend is gone, and the socket does
     /// not reconnect.
     closed: bool,
@@ -345,7 +450,7 @@ impl EngineTransport {
         let (mut input, output) =
             runtime.block_on(dial(handshake_address, engine_index, &ready, init_timeout))?;
 
-        let (request_tx, requests) = mpsc::channel();
+        let (request_tx, requests) = RequestQueue::new();
         let outputs = spawn_output(&runtime, output, engine_index);
         let health_outputs = outputs.clone();
         runtime.spawn(async move {
@@ -586,26 +691,18 @@ impl Frontend for EngineTransport {
             None => wait,
         };
         // What arrived before the input closed is still delivered first.
-        let first = match wait {
-            Some(timeout) => match self.requests.recv_timeout(timeout) {
-                Ok(request) => Some(request),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.input_closed();
-                    None
-                }
-            },
-            None => match self.requests.try_recv() {
-                Ok(request) => Some(request),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.input_closed();
-                    None
-                }
-            },
-        };
-        let received = first.into_iter().chain(self.requests.try_iter()).collect();
+        let (received, disconnected) = self.requests.receive(wait);
+        if disconnected {
+            self.input_closed();
+        }
         self.translate(received)
+    }
+
+    fn attach_peer_wake(
+        &mut self,
+        pending: Arc<AtomicUsize>,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        Some(self.requests.attach_peer_wake(pending))
     }
 
     fn closed(&self) -> bool {
@@ -771,8 +868,8 @@ mod tests {
 
     type Sent = tokio::sync::mpsc::UnboundedReceiver<Outgoing>;
 
-    fn transport(engine_index: u16) -> (EngineTransport, mpsc::Sender<EngineRequest>, Sent) {
-        let (request_tx, requests) = mpsc::channel();
+    fn transport(engine_index: u16) -> (EngineTransport, RequestSender, Sent) {
+        let (request_tx, requests) = RequestQueue::new();
         let (outputs, sent) = tokio::sync::mpsc::unbounded_channel();
         let transport = EngineTransport {
             engine_index,
@@ -972,7 +1069,7 @@ mod tests {
 
     #[test]
     fn a_closed_input_is_noticed_after_its_last_messages() {
-        let (request_tx, requests) = mpsc::channel();
+        let (request_tx, requests) = RequestQueue::new();
         let (outputs, _sent) = tokio::sync::mpsc::unbounded_channel();
         let mut transport = EngineTransport {
             engine_index: 0,
@@ -994,5 +1091,37 @@ mod tests {
         assert!(transport.receive(Some(Duration::from_secs(10))).is_empty());
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(transport.closed());
+    }
+
+    #[test]
+    fn peer_collective_frame_wakes_idle_frontend_wait_immediately() {
+        let (mut transport, _request_tx, _sent) = transport(0);
+        let pending = Arc::new(AtomicUsize::new(0));
+        let wake = transport
+            .attach_peer_wake(pending.clone())
+            .expect("transport supports peer wake");
+        let pending_bg = pending.clone();
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            pending_bg.fetch_add(1, Ordering::SeqCst);
+            wake();
+        });
+        let started = Instant::now();
+        assert!(transport.receive(Some(Duration::from_secs(5))).is_empty());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "idle wait did not wake on peer frame: {:?}",
+            started.elapsed()
+        );
+        notifier.join().unwrap();
+        // Frame already pending before wait starts returns immediately without sleeping.
+        let started = Instant::now();
+        assert!(transport.receive(Some(Duration::from_secs(5))).is_empty());
+        assert!(started.elapsed() < Duration::from_millis(100));
+        // Once consumed, wait respects timeout when idle.
+        pending.store(0, Ordering::SeqCst);
+        let started = Instant::now();
+        assert!(transport.receive(Some(Duration::from_millis(30))).is_empty());
+        assert!(started.elapsed() >= Duration::from_millis(25));
     }
 }

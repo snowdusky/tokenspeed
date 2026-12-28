@@ -335,6 +335,25 @@ impl Connection {
         }
         Ok(None)
     }
+
+    /// Resolves once the peer closes or resets this outbound PUSH connection.
+    /// A ZMTP PULL peer never writes after READY, so readability with EOF or
+    /// error signals that the remote rank exited or restarted.
+    pub(super) async fn wait_closed(&self) {
+        let stream = self.io.get_ref();
+        let mut byte = [0u8; 1];
+        loop {
+            if stream.readable().await.is_err() {
+                return;
+            }
+            match stream.try_read(&mut byte) {
+                Ok(0) => return,
+                Ok(_) => return,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(_) => return,
+            }
+        }
+    }
 }
 
 async fn wait_after_accept_error(error: io::Error) {

@@ -38,7 +38,10 @@ use std::{
     collections::HashMap,
     io::{self, Read, Write},
     net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -170,6 +173,27 @@ impl Listener {
 
 type Frame = (Tag, Vec<u8>);
 
+type WakeHook = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct InboxState {
+    pending_frames: Arc<AtomicUsize>,
+    wake: Mutex<Option<WakeHook>>,
+}
+
+impl InboxState {
+    fn notify(&self) {
+        let hook = self
+            .wake
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 struct Peer {
     stream: TcpStream,
     frames: mpsc::Receiver<io::Result<Frame>>,
@@ -181,6 +205,7 @@ pub struct Mesh {
     rank: usize,
     peers: Vec<Option<Peer>>,
     sequences: HashMap<u32, u64>,
+    inbox: Arc<InboxState>,
 }
 
 fn write_u32(out: &mut Vec<u8>, value: u32) {
@@ -321,6 +346,7 @@ impl Mesh {
             }
         }
 
+        let inbox = Arc::new(InboxState::default());
         let mut peers = Vec::with_capacity(world);
         for (peer, stream) in streams.into_iter().enumerate() {
             let Some(stream) = stream else {
@@ -330,12 +356,19 @@ impl Mesh {
             stream.set_nodelay(true)?;
             let mut reading = stream.try_clone()?;
             let (sender, frames) = mpsc::channel();
+            let peer_inbox = inbox.clone();
             let reader = thread::Builder::new()
                 .name(format!("ts-mesh-{peer}"))
                 .spawn(move || loop {
                     let frame = read_frame(&mut reading);
                     let failed = frame.is_err();
-                    if sender.send(frame).is_err() || failed {
+                    peer_inbox.pending_frames.fetch_add(1, Ordering::SeqCst);
+                    if sender.send(frame).is_err() {
+                        peer_inbox.pending_frames.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    }
+                    peer_inbox.notify();
+                    if failed {
                         return;
                     }
                 })?;
@@ -350,6 +383,7 @@ impl Mesh {
             rank,
             peers,
             sequences: HashMap::new(),
+            inbox,
         })
     }
 
@@ -374,6 +408,28 @@ impl Mesh {
     /// This rank.
     pub fn rank(&self) -> usize {
         self.rank
+    }
+
+    /// Shared count of peer collective frames queued for consumption.
+    pub fn pending_frames_counter(&self) -> Arc<AtomicUsize> {
+        self.inbox.pending_frames.clone()
+    }
+
+    /// Whether any peer collective frame is already queued in this mesh.
+    pub fn has_pending_frames(&self) -> bool {
+        self.inbox.pending_frames.load(Ordering::SeqCst) > 0
+    }
+
+    /// Register a wake callback invoked whenever a peer collective frame lands.
+    pub fn set_wake_hook(&self, hook: WakeHook) {
+        *self
+            .inbox
+            .wake
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(hook);
+        if self.has_pending_frames() {
+            self.inbox.notify();
+        }
     }
 
     fn next_tag(&mut self, kind: u8, group: &Group) -> Tag {
@@ -412,6 +468,7 @@ impl Mesh {
             .frames
             .recv()
             .map_err(|_| Error::PeerClosed(rank))?;
+        self.inbox.pending_frames.fetch_sub(1, Ordering::SeqCst);
         let (received, payload) = frame.map_err(|error| match error.kind() {
             io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset => {
                 Error::PeerClosed(rank)
