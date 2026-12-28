@@ -303,3 +303,20 @@ def test_moe_source_rows_publish_overwrites_external_device_mutation():
     rows.counts = saved
     rows.publish((12, 12))
     assert rows.source_token_counts.tolist() == [12, 12]
+
+
+def test_split_capture_ladders_include_split_round_series():
+    from tokenspeed.runtime.execution.cudagraph_memory import estimate_cudagraph_memory
+
+    runner = _runner_for_plan()
+    ladders = runner.capture_ladders(entries=5)
+    assert "decode:split-round" in ladders
+    assert ladders["decode:split-round"].widths == (1,)
+    assert ladders["decode:split-round"].sampled == (0,)
+    samples = {
+        name: [1024] * len(ladder.sampled) for name, ladder in ladders.items()
+    }
+    estimate = estimate_cudagraph_memory(samples, ladders)
+    assert "decode:split-round" in estimate.series
+    assert estimate.series["decode:split-round"].measured == 1024
+    assert estimate.series["decode:split-round"].unsampled == 0

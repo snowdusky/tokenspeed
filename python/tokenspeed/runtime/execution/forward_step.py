@@ -829,12 +829,15 @@ class ForwardStepRunner:
         first capture is a one-off that must not be extrapolated across the
         ladder entries the probe did not sample.
         """
-        return {
+        ladders = {
             f"decode:{variant}": CapturedLadder(
                 ladder, probe_positions(len(ladder), entries)
             )
             for variant, ladder in self.capture_plan.items()
         }
+        if self.split_decode_graphs and ladders:
+            ladders["decode:split-round"] = CapturedLadder((1,), (0,))
+        return ladders
 
     def release_graphs(self) -> None:
         """Drop the captured graphs and the pool they share.
