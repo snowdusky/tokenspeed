@@ -462,3 +462,5 @@ class ModelExecutionResult:
 
 
 ModelExecutionResult.sync._npu_poll_sync = True
+# NPU events need host polling because ``synchronize`` is not reliable here.
+# Remove this marker when the NPU event path provides a native synchronization call.

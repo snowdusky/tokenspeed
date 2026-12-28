@@ -573,6 +573,17 @@ def test_drafter_future_inputs_keep_original_request_rows():
             RUNTIME + "execution/model_executor.py", "drafter_accept_lengths"
         ),
     )
+    run_target_logits = load_symbol(
+        RUNTIME + "execution/model_executor.py",
+        "_run_target_logits",
+        owner="ModelExecutor",
+    )
+    sample_target_logits = load_symbol(
+        RUNTIME + "execution/model_executor.py",
+        "_sample_target_logits",
+        owner="ModelExecutor",
+        replace=dataclasses.replace,
+    )
     future_inputs = torch.full((6, 3), 77, dtype=torch.int32)
     draft_tokens = torch.tensor(
         [[11, 12, 13], [-99, -99, -99], [21, 22, 23], [31, 32, 33]]
@@ -586,6 +597,7 @@ def test_drafter_future_inputs_keep_original_request_rows():
         dspark_context_producer=None,
         forward_step=SimpleNamespace(draft_overlap=None),
         attn_backend=SimpleNamespace(
+            prepare_pending_recurrent_state=lambda *args, **kwargs: None,
             prepare_cache_batch=lambda *args, **kwargs: None,
             writeback_accepted_kv=lambda *args: None,
         ),
@@ -594,9 +606,10 @@ def test_drafter_future_inputs_keep_original_request_rows():
             prepare_target_forward=lambda ctx: None,
             target_forward_context=lambda ctx: nullcontext(),
             rewrite_verify_outputs=lambda ctx, output_tokens, accept_lengths: None,
+            commit_proposals_to_future_map=lambda rows, slots: False,
             run=lambda **kwargs: draft_tokens,
         ),
-        config=SimpleNamespace(pp_size=1),
+        config=SimpleNamespace(pp_size=1, spec_num_tokens=3),
         nan_guard=NanGuard(4, "cpu"),
         runtime_states=SimpleNamespace(
             future_input_map=future_inputs,
@@ -615,11 +628,18 @@ def test_drafter_future_inputs_keep_original_request_rows():
         _run_sampling=lambda *args: (tokens, lengths),
         _record_draft_final_cache_step=lambda num_extends: None,
     )
+    executor._run_target_logits = lambda bs, ctx, *, grammar_input_ids_slice: run_target_logits(
+        executor, bs, ctx, grammar_input_ids_slice=grammar_input_ids_slice
+    )
+    executor._sample_target_logits = lambda logits_output, ctx, sampling_info: sample_target_logits(
+        executor, logits_output, ctx, sampling_info
+    )
     ctx = SimpleNamespace(
         bs=4,
         num_extends=2,
         output_layout=ForwardOutputLayout(2, 1, 2, 3),
         decode_query_indptr=None,
+        forward_mode=SimpleNamespace(is_decode=lambda: False),
     )
     forward(executor, 4, ctx, None)
     assert future_inputs.tolist() == [
@@ -678,12 +698,14 @@ def test_layout_and_decoder_metadata_agree_on_current_prefill_target(
         spec_num_tokens=2,
         spec=SimpleNamespace(sliding_window_tokens=2, max_query_tokens=32),
         _swa_plans={},
+        _sharded_swa_plans={},
         _prefill_layouts={},
         _prefill_kv_batch=None,
         _prepared_selections={},
         _prepared_swa_writes={},
         _decode_schedules={},
         _index_geometry={},
+        _index_history={},
         _prefill_indices={},
         sparse_topk={},
         _check_tables=lambda *args: None,
@@ -842,10 +864,14 @@ def test_graph_padding_restores_live_output_layout(live_bs):
             indices, (0, bs - len(indices)), value=0
         ),
         _prepare_request_token_history_graph_inputs=lambda **kwargs: None,
+        _validate_live_block_tables=lambda *args, **kwargs: None,
         _prepare_decode_metadata=lambda *args, **kwargs: None,
         _cuda_graph_key=lambda bs: (CUDA_GRAPH_VARIANT_DEFAULT, bs),
+        split_decode_graphs=False,
         _graph_debug=False,
         _expert_load_rows=None,
+        moe_source_rows=(),
+        runtime_states=None,
         _mega_moe_live_requests=live_requests,
         device="cuda",
         config=SimpleNamespace(spec_draft_tree=False),

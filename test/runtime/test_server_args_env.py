@@ -140,6 +140,32 @@ def test_adaptive_dspark_cli_reaches_runtime_and_resets():
         global_server_args_dict_update(args)
         assert global_server_args_dict["enable_dsv41_adaptive_dspark"] is False
         assert global_server_args_dict["dsv41_dspark_min_batch_size"] == 32
+        args = prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--device",
+                "npu",
+                "--disable-prefill-graph",
+                "--disable-pdl",
+            ]
+        )
+        global_server_args_dict_update(args)
+        assert global_server_args_dict["dsv41_dspark_min_batch_size"] == 7
+        args = prepare_server_args(
+            [
+                "--model",
+                "x",
+                "--device",
+                "npu",
+                "--disable-prefill-graph",
+                "--disable-pdl",
+                "--dsv41-dspark-min-batch-size",
+                "10",
+            ]
+        )
+        global_server_args_dict_update(args)
+        assert global_server_args_dict["dsv41_dspark_min_batch_size"] == 10
     finally:
         global_server_args_dict.clear()
         global_server_args_dict.update(original)

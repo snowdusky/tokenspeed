@@ -589,7 +589,7 @@ class ForwardStepRunner:
         # re-verified before every replay (graph_ptr_guard). Off by default —
         # replays then pay a single bool check.
         self._graph_debug = graph_debug_enabled()
-        self._metadata_snapshots: dict[tuple[str, int], dict[str, dict]] = {}
+        self._metadata_snapshots: dict[tuple[object, ...], dict[str, dict]] = {}
 
         self._forward_func: Callable | None = forward_func
         self._target_forward_func = target_forward_func
@@ -743,51 +743,53 @@ class ForwardStepRunner:
         rank = self.global_rank
         ladders = self.capture_ladders(entries)
         target_shapes: list[tuple[int, int]] = []
-        for variant in self._split_capture_variants():
-            ladder = ladders[f"decode:{variant}"]
-            sampled_qs = [ladder.widths[i] for i in ladder.sampled]
+        try:
+            for variant in self._split_capture_variants():
+                ladder = ladders[f"decode:{variant}"]
+                sampled_qs = [ladder.widths[i] for i in ladder.sampled]
+                if rank == 0:
+                    logger.info(
+                        f"Capturing split target graphs variant={variant}: Q={sampled_qs}"
+                    )
+                for query_tokens in sampled_qs:
+                    target_req_bs = drafter.decode_graph_target_request_capacity(
+                        query_tokens, self.max_capture_bs
+                    )
+                    target_shapes.append((target_req_bs, query_tokens))
+                    self._split_capture_phase = "target"
+                    self._split_capture_query_tokens = query_tokens
+                    graph, output = self._capture_one(
+                        target_req_bs,
+                        variant=self._query_variant(
+                            variant, query_tokens, target_req_bs
+                        ),
+                        observer=observer.measure(f"decode:{variant}"),
+                    )
+                    self.target_graphs[(variant, query_tokens)] = graph
+                    self.target_output_buffers[(variant, query_tokens)] = output
+            draft_ladder = ladders["decode:draft"]
+            sampled_bs = [draft_ladder.widths[i] for i in draft_ladder.sampled]
             if rank == 0:
-                logger.info(
-                    f"Capturing split target graphs variant={variant}: Q={sampled_qs}"
+                logger.info(f"Capturing split draft graphs: B_sync={sampled_bs}")
+            for graph_bs in sampled_bs:
+                self._split_capture_phase = "draft"
+                self._split_capture_query_tokens = None
+                graph, _ = self._capture_one(
+                    graph_bs,
+                    variant=CUDA_GRAPH_VARIANT_DEFAULT,
+                    observer=observer.measure("decode:draft"),
                 )
-            for query_tokens in sampled_qs:
-                target_req_bs = drafter.decode_graph_target_request_capacity(
-                    query_tokens, self.max_capture_bs
+                self.draft_graphs[graph_bs] = graph
+            with observer.measure("decode:split-round"):
+                drafter.capture_split_round_graphs(
+                    target_shapes=tuple(dict.fromkeys(target_shapes)),
+                    draft_batch_sizes=tuple(sampled_bs),
+                    stream=self.stream,
+                    pool=global_graph_memory_pool,
                 )
-                target_shapes.append((target_req_bs, query_tokens))
-                self._split_capture_phase = "target"
-                self._split_capture_query_tokens = query_tokens
-                graph, output = self._capture_one(
-                    target_req_bs,
-                    variant=self._query_variant(
-                        variant, query_tokens, target_req_bs
-                    ),
-                    observer=observer.measure(f"decode:{variant}"),
-                )
-                self.target_graphs[(variant, query_tokens)] = graph
-                self.target_output_buffers[(variant, query_tokens)] = output
-        draft_ladder = ladders["decode:draft"]
-        sampled_bs = [draft_ladder.widths[i] for i in draft_ladder.sampled]
-        if rank == 0:
-            logger.info(f"Capturing split draft graphs: B_sync={sampled_bs}")
-        for graph_bs in sampled_bs:
-            self._split_capture_phase = "draft"
+        finally:
+            self._split_capture_phase = None
             self._split_capture_query_tokens = None
-            drafter.prepare_draft_graph_capture_state(graph_bs)
-            graph, _ = self._capture_one(
-                graph_bs,
-                variant=CUDA_GRAPH_VARIANT_DEFAULT,
-                observer=observer.measure("decode:draft"),
-            )
-            self.draft_graphs[graph_bs] = graph
-        self._split_capture_phase = None
-        self._split_capture_query_tokens = None
-        drafter.capture_split_round_graphs(
-            target_shapes=tuple(dict.fromkeys(target_shapes)),
-            draft_batch_sizes=tuple(sampled_bs),
-            stream=self.stream,
-            pool=global_graph_memory_pool,
-        )
 
     @property
     def capture_plan(self) -> dict[str, list[int]]:
@@ -944,24 +946,54 @@ class ForwardStepRunner:
         steps can publish narrower views over the same write-slot storage.
         CUDA and ROCm take the snapshot after capture has finished.
         """
-        snapshots = {"target": snapshot_graph_metadata(self.attn_backend)}
-        if self.draft_attn_backend is not None:
-            snapshots["draft"] = snapshot_graph_metadata(self.draft_attn_backend)
+        if self.split_decode_graphs and self._split_capture_phase == "target":
+            snapshots = {"target": snapshot_graph_metadata(self.attn_backend)}
+            variant, _ = self._split_query_variant(graph_key[0], graph_key[1])
+            graph_key = ("target", variant, self._split_capture_query_tokens)
+        elif self.split_decode_graphs and self._split_capture_phase == "draft":
+            if self.draft_attn_backend is None:
+                return
+            snapshots = {"draft": snapshot_graph_metadata(self.draft_attn_backend)}
+            graph_key = ("draft", graph_key[1])
+        else:
+            snapshots = {"target": snapshot_graph_metadata(self.attn_backend)}
+            if self.draft_attn_backend is not None:
+                snapshots["draft"] = snapshot_graph_metadata(self.draft_attn_backend)
         self._metadata_snapshots[graph_key] = snapshots
 
-    def _verify_graph_metadata(self, graph_key: tuple[str, int]) -> None:
+    def _verify_graph_metadata(self, graph_key: tuple[object, ...]) -> None:
         """Assert the refresh rebound the tensors the captured graph reads."""
         snapshots = self._metadata_snapshots.get(graph_key)
         if snapshots is None:
             return
-        context = f"variant={graph_key[0]!r}, bs={graph_key[1]}"
-        verify_graph_metadata(
-            self.attn_backend, snapshots["target"], context=f"target, {context}"
-        )
+        if graph_key[0] == "target":
+            context = f"variant={graph_key[1]!r}, q={graph_key[2]}"
+        elif graph_key[0] == "draft":
+            context = f"bs={graph_key[1]}"
+        else:
+            context = f"variant={graph_key[0]!r}, bs={graph_key[1]}"
+        if "target" in snapshots:
+            verify_graph_metadata(
+                self.attn_backend, snapshots["target"], context=f"target, {context}"
+            )
         if self.draft_attn_backend is not None and "draft" in snapshots:
             verify_graph_metadata(
                 self.draft_attn_backend, snapshots["draft"], context=f"draft, {context}"
             )
+
+    def captured_graphs(self) -> Iterator[object]:
+        """Yield every captured graph, including split target and draft graphs."""
+        seen: set[int] = set()
+        for graph in (
+            *self.graphs.values(),
+            *self.target_graphs.values(),
+            *self.draft_graphs.values(),
+        ):
+            marker = id(graph)
+            if marker in seen:
+                continue
+            seen.add(marker)
+            yield graph
 
     def _prepare_request_token_history_graph_inputs(
         self, *, active_bs: int, padded_bs: int
@@ -1570,14 +1602,12 @@ class ForwardStepRunner:
                 rows.upload_scattered(
                     target_capacity, [target_capacity] * self.world_size
                 )
-            draft_capacity = tokens
-            if self._split_capture_phase == "draft":
-                draft_tokens = (
-                    self.drafter.draft_tokens_per_req
-                    if self.drafter is not None
-                    else max(1, self.max_tokens_per_req - 1)
-                )
-                draft_capacity = bs * draft_tokens
+            draft_tokens = (
+                self.drafter.draft_tokens_per_req
+                if self.drafter is not None
+                else max(1, self.max_tokens_per_req - 1)
+            )
+            draft_capacity = bs * draft_tokens
             for rows in self.draft_moe_source_rows:
                 rows.upload_scattered(
                     draft_capacity, [draft_capacity] * self.world_size
@@ -1796,6 +1826,16 @@ class ForwardStepRunner:
         assert drafter is not None
         graph_bs = self._padded_bs(bs, ctx)
         drafter.round_block_tables = block_tables
+        original_input_num_tokens = ctx.input_num_tokens
+        sentinel = int(self.config.max_req_pool_size)
+        req_pool = self.input_buffers.req_pool_indices_buf
+        state_pool = self.input_buffers.state_write_req_pool_indices_buf
+        sentinel_pad = max(int(graph_bs), int(self.max_capture_bs))
+        if sentinel_pad > bs:
+            req_pool[bs:sentinel_pad].fill_(sentinel)
+            state_pool[bs:sentinel_pad].fill_(sentinel)
+            self.input_buffers.seq_lens_buf[bs:sentinel_pad].fill_(1)
+        settle()
         query_tokens, target_req_bs = drafter.prepare_split_decode_layout(
             ctx,
             actual_bs=bs,
@@ -1809,9 +1849,6 @@ class ForwardStepRunner:
         ctx.output_layout = ForwardOutputLayout(0, 0, max_pad, self.max_tokens_per_req)
         marked_load_rows = False
         try:
-            sentinel = int(self.config.max_req_pool_size)
-            req_pool = self.input_buffers.req_pool_indices_buf
-            state_pool = self.input_buffers.state_write_req_pool_indices_buf
             if max_pad > bs:
                 req_pool[bs:max_pad].fill_(sentinel)
                 state_pool[bs:max_pad].fill_(sentinel)
@@ -1826,7 +1863,7 @@ class ForwardStepRunner:
                 self.input_buffers.seq_lens_buf[:max_pad],
                 ctx.forward_mode,
                 use_graph=True,
-                settle=settle,
+                settle=lambda: None,
                 block_tables=block_tables,
             )
             variant = self._cuda_graph_replay_variant()
@@ -1863,6 +1900,9 @@ class ForwardStepRunner:
                     self._expert_load_rows.rows(query_tokens), bs=bs
                 )
                 marked_load_rows = True
+            if self._graph_debug:
+                self._verify_graph_metadata(("target", variant, int(query_tokens)))
+                self._verify_graph_metadata(("draft", graph_bs))
             self.deepep_adapter.replay()
             with (
                 torch.inference_mode() if self.device == "npu" else nullcontext(),
@@ -1888,6 +1928,7 @@ class ForwardStepRunner:
                 self._expert_load_rows.clear()
             ctx.bs = bs
             ctx.output_layout = live_output_layout
+            ctx.input_num_tokens = original_input_num_tokens
 
     def __call__(
         self,

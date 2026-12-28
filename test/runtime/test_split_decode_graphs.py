@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +9,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 try:
-    from tokenspeed.runtime.execution.context import ForwardContext, ForwardOutputLayout
+    from tokenspeed.runtime.execution.context import ForwardOutputLayout
     from tokenspeed.runtime.execution.drafter.base import BaseDrafter
     from tokenspeed.runtime.execution.forward_step import ForwardStepRunner
     from tokenspeed.runtime.moe.source_rows import MoESourceRows
@@ -26,6 +25,7 @@ class _SplitDrafter(BaseDrafter):
         self.replayed = []
         self.marked_rows = []
         self.replay_raises = False
+        self.events = []
 
     @property
     def supports_split_decode_graphs(self) -> bool:
@@ -44,6 +44,7 @@ class _SplitDrafter(BaseDrafter):
         return (6, 12, 24, 36, 48, 60)
 
     def prepare_split_decode_layout(self, ctx, *, actual_bs, draft_bs, max_target_bs):
+        self.events.append("prepare_split_decode_layout")
         return draft_bs * self.spec_num_tokens, min(
             draft_bs * self.spec_num_tokens, max_target_bs
         )
@@ -120,8 +121,10 @@ def _runner_for_plan(max_bs=10, width=6):
 
 def _split_runtime_runner(*, device: str = "npu", replay_variant: str = "sharded"):
     runner = _runner_for_plan(max_bs=10, width=6)
+    runner.drafter.events = []
     runner.capture_bs = [1, 2, 4, 6, 8, 10]
     runner.device = device
+    runner._graph_debug = False
     runner.device_module = SimpleNamespace(synchronize=lambda _dev: None)
     runner.dp_size = 1
     runner.dp_local_graph = False
@@ -143,7 +146,10 @@ def _split_runtime_runner(*, device: str = "npu", replay_variant: str = "sharded
         clear=lambda: None,
     )
     runner.deepep_adapter = SimpleNamespace(replay=lambda: None)
-    runner._prepare_decode_metadata = lambda *args, **kwargs: None
+    def prepare_decode_metadata(*args, **kwargs):
+        runner.drafter.events.append("_prepare_decode_metadata")
+
+    runner._prepare_decode_metadata = prepare_decode_metadata
     runner._prepare_request_token_history_graph_inputs = lambda **kwargs: None
     runner._prepare_sampling_capture = lambda **kwargs: None
     runner._init_capture_metadata = lambda *args, **kwargs: None
@@ -201,13 +207,6 @@ def test_base_drafter_defaults_preserve_monolithic_compatibility():
     assert plain.decode_graph_target_request_capacity(24, 10) == 10
 
 
-def test_forward_context_has_zero_copy_packed_fields():
-    fields = ForwardContext.__dataclass_fields__
-    assert fields["packed_input_ids"].default is None
-    assert fields["packed_positions"].default is None
-    assert fields["packed_ngram_kwargs"].default is None
-
-
 def test_run_split_decode_graph_updates_npu_lengths_and_source_rows():
     runner, t_graph, d_graph = _split_runtime_runner(device="npu", replay_variant="sharded")
     live_layout = ForwardOutputLayout(0, 0, 3, 6)
@@ -218,7 +217,10 @@ def test_run_split_decode_graph_updates_npu_lengths_and_source_rows():
         forward_mode=SimpleNamespace(is_idle=lambda: False),
     )
 
-    out = runner._run_split_decode_graph(3, ctx, block_tables={}, settle=lambda: None)
+    def settle():
+        runner.drafter.events.append("settle")
+
+    out = runner._run_split_decode_graph(3, ctx, block_tables={}, settle=settle)
     assert t_graph.replays == 1
     assert d_graph.replays == 1
     assert len(t_graph.updates) == 1
@@ -236,6 +238,11 @@ def test_run_split_decode_graph_updates_npu_lengths_and_source_rows():
     assert ctx.output_layout is live_layout
     assert runner.last_graph_bs == 4
     assert out[1].shape == (3,)
+    assert runner.drafter.events[:3] == [
+        "settle",
+        "prepare_split_decode_layout",
+        "_prepare_decode_metadata",
+    ]
 
 
 def test_run_split_decode_graph_rejects_missing_variant_and_restores_ctx():

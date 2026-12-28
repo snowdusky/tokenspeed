@@ -359,8 +359,6 @@ class TargetVerifyCalibration:
         reduced: list[tuple[int, float]] = []
         counts: list[int] = []
         for q, values in sorted(target_samples.items()):
-            if type(q) is not int or q < 1:
-                raise ValueError("target capacities must be positive integers")
             if len(values) < minimum_samples:
                 raise ValueError("insufficient calibration samples")
             if any(not math.isfinite(v) or v <= 0 for v in values):
@@ -464,6 +462,11 @@ class SplitVerifyCalibrationCache:
             draft_profile, DraftVerifyCalibration
         ):
             raise ValueError("draft_profile must be a draft calibration")
+        widths = {profile.verify_width for profile in target_profiles}
+        if draft_profile is not None:
+            widths.add(draft_profile.verify_width)
+        if len(widths) != 1:
+            raise ValueError("calibration profiles must use one verify width")
         for index, profile in enumerate(target_profiles):
             for previous in target_profiles[:index]:
                 if (

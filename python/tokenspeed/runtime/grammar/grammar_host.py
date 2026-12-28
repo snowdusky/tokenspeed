@@ -665,14 +665,13 @@ def load_grammar_host_ext() -> Any:
     with _ext_lock:
         if _ext is not None:
             return _ext
-        import fcntl
         import glob
         import os
         from pathlib import Path
         import sys
 
         import torch
-        from torch.utils.cpp_extension import CUDA_HOME, _get_build_directory, load_inline
+        from torch.utils.cpp_extension import CUDA_HOME, load_inline
 
         # The host node needs the CUDA or Ascend NPU runtime; elsewhere no GPU runtime is needed.
         cuda_host_node = torch.version.cuda is not None
@@ -732,6 +731,10 @@ def load_grammar_host_ext() -> Any:
             )
 
         if npu_host_node:
+            import fcntl
+
+            from torch.utils.cpp_extension import _get_build_directory
+
             build_dir = Path(_get_build_directory(ext_name, verbose=False))
             build_dir.mkdir(parents=True, exist_ok=True)
             flock_path = build_dir.parent / f".{ext_name}.flock"

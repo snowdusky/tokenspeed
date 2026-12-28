@@ -5807,10 +5807,11 @@ class ServerArgs:
         parser.add_argument(
             "--dsv41-dspark-min-batch-size",
             type=int,
-            default=ServerArgs.dsv41_dspark_min_batch_size,
+            default=None,
             help="Enable adaptive DSpark when the maximum actual local decode "
             "batch size across attention ranks reaches this threshold. Uneven "
-            "or idle DP ranks share the selected physical query capacity.",
+            "or idle DP ranks share the selected physical query capacity. "
+            "Defaults to 7 on NPU and 32 on other devices.",
         )
         parser.add_argument(
             "--draft-model-path-use-base",
@@ -6943,6 +6944,13 @@ class ServerArgs:
                     "--tensor-parallel-size is an alias for --attn-tp-size."
                 )
             args.attn_tp_size = tensor_parallel_size
+
+        if getattr(args, "dsv41_dspark_min_batch_size", None) is None:
+            args.dsv41_dspark_min_batch_size = (
+                7
+                if getattr(args, "device", cls.device) == "npu"
+                else cls.dsv41_dspark_min_batch_size
+            )
 
         # Only pass fields that argparse actually produced. Falling back to
         # ``None`` for missing attrs would silently clobber dataclass defaults
