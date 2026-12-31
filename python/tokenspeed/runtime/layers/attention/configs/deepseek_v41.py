@@ -19,6 +19,7 @@
 # SOFTWARE.
 
 from dataclasses import dataclass
+from typing import ClassVar
 
 import torch
 from tokenspeed_kernel.platform import current_platform
@@ -46,6 +47,9 @@ def is_deepseek_v41_config(hf_config) -> bool:
 
 @dataclass(kw_only=True)
 class DeepseekV41Config(SoftmaxAttnConfig):
+    # Stock V4.1 writes its cache outside AttentionBackend.forward; backend
+    # subclasses that record per-layer steps explicitly opt in.
+    supports_pd_layerwise_streaming: ClassVar[bool] = False
     compress_ratios: tuple[int, ...]
     kv_owners: tuple[int, ...]
     index_sources: tuple[int, ...]
@@ -90,6 +94,7 @@ class DeepseekV41Config(SoftmaxAttnConfig):
         if (
             server_args.disaggregation_mode != "null"
             and int(server_args.disaggregation_layerwise_interval) != 0
+            and not cls.supports_pd_layerwise_streaming
         ):
             # forward_v41 writes its cache outside AttentionBackend.forward, so
             # no per-layer cache step is recorded for the layerwise sender.

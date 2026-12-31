@@ -3007,6 +3007,8 @@ def _arm_layerwise_streaming(server_args, executor, kv_transfer, gpu_id: int) ->
 
     step_counter = StepCounter(executor.device, gpu_id)
     executor.attn_backend.register_step_counter(step_counter)
-    if executor.draft_attn_backend is not None:
+    if executor.draft_attn_backend is not None or getattr(
+        executor.attn_backend, "withholds_layerwise_tail_for_draft", False
+    ):
         executor.register_draft_final_step_counter(step_counter)
     kv_transfer.register_layerwise_step_counter(step_counter, interval)

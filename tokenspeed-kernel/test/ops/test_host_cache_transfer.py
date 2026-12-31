@@ -1803,3 +1803,152 @@ def test_load_block_transfers_columnar_matches_legacy_and_validates(
     large_batch = BlockTransferBatch.from_group_pairs((g0, g1), (g0, g1))
     count, offsets = workspace_col.load_block_transfers(large_batch, geometry=geometry)
     assert (count, offsets) == (n, (0, n // 2, n))
+
+
+def test_dma_merged_rows_coalesces_only_contiguous_device_and_host_spans(
+    host_transfer_contract,
+):
+    geometry = host_transfer_contract.build_host_transfer_geometry(
+        rows=(
+            (0, 0, 100, 256, 128, 0, 4, 40),
+            (0, 0, 140, 256, 128, 40, 4, 40),  # contiguous on both device and host
+            (0, 0, 192, 256, 128, 80, 4, 32),  # gap on device (180 != 192)
+            (1, 1, 200, 2048, 1200, 0, 1, 1000),
+        ),
+        layer_slices=((0, 3), (3, 1)),
+        group_packing=(4, 1),
+        host_group_packing=(4, 1),
+        host_lcm_block_bytes=1280,
+        num_host_lcm_blocks=2,
+        num_device_lcm_blocks=16,
+        num_device_buffers=2,
+    )
+    merged = geometry.dma_merged_rows(0, 4)
+    assert [(r.group_index, r.device_zero, r.host_field_offset, r.payload_bytes) for r in merged] == [
+        (0, 100, 0, 80),
+        (0, 192, 80, 32),
+        (1, 200, 0, 1000),
+    ]
+    assert geometry.dma_merged_rows(0, 0) == ()
+
+
+def test_transfer_dma_npu_vectorized_address_math_and_bounds(monkeypatch):
+    module = _load_host_transfer_contract_module()
+
+    dev_stride = 3 << 30  # > 2 GiB to verify int64 offset arithmetic
+    geometry = module.build_host_transfer_geometry(
+        rows=(
+            (0, 0, 16, dev_stride, 64, 0, 4, 32),
+            (0, 0, 48, dev_stride, 64, 32, 4, 32),  # merges with row 0 -> payload 64
+            (1, 1, 128, 512, 256, 0, 1, 200),
+        ),
+        layer_slices=((0, 3),),
+        group_packing=(4, 1),
+        host_group_packing=(4, 1),
+        host_lcm_block_bytes=256,
+        num_host_lcm_blocks=4,
+        num_device_lcm_blocks=2,
+        num_device_buffers=2,
+    )
+    workspace = module.HostTransferWorkspace()
+    num_blocks, _ = workspace.load_block_transfers(
+        [(0, 1, 6), (1, 1, 2)], geometry=geometry
+    )
+
+    class _FakeDevBuf:
+        def __init__(self, ptr: int, nbytes: int):
+            self._ptr = ptr
+            self._nbytes = nbytes
+            self.device = torch.device("npu:0")
+
+        def is_contiguous(self) -> bool:
+            return True
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def numel(self) -> int:
+            return self._nbytes
+
+        def element_size(self) -> int:
+            return 1
+
+    class _FakeHostBuf:
+        def __init__(self, ptr: int, nbytes: int):
+            self._ptr = ptr
+            self._nbytes = nbytes
+            self.device = SimpleNamespace(type="cpu")
+            self.dtype = torch.uint8
+
+        def is_contiguous(self) -> bool:
+            return True
+
+        def is_pinned(self) -> bool:
+            return True
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def numel(self) -> int:
+            return self._nbytes
+
+    dev_bufs = (_FakeDevBuf(0x10_0000_0000, 8 << 30), _FakeDevBuf(0x20_0000_0000, 4096))
+    host_buf = _FakeHostBuf(0x30_0000_0000, 4096)
+
+    calls = []
+    monkeypatch.setattr(module, "_ascend_stream_and_device", lambda _d, _s: (2, 0xBEEF))
+    monkeypatch.setattr(
+        module.torch,
+        "get_device_module",
+        lambda _d: SimpleNamespace(stream=lambda _s: MagicMock(__enter__=lambda *_: None, __exit__=lambda *_: None)),
+    )
+    import tokenspeed_kernel.thirdparty.ascend.memcpy as ascend_memcpy
+
+    monkeypatch.setattr(
+        ascend_memcpy,
+        "ascend_memcpy_batch_async",
+        lambda **kw: calls.append(kw),
+    )
+
+    for direction in ("d2h", "h2d"):
+        calls.clear()
+        module._transfer_dma_npu_vectorized(
+            direction,
+            dev_bufs,
+            host_buf,
+            geometry,
+            workspace,
+            stream=None,
+            num_blocks=num_blocks,
+            geometry_offset=0,
+            num_geometry_rows=3,
+        )
+        assert len(calls) == 1
+        c = calls[0]
+        assert c["dst_addrs"].dtype == np.uint64 and c["dst_addrs"].flags.c_contiguous
+        # Group 0: d_id=1 => dev=0x10_0000_0000 + 16 + 3GiB; h_id=6 (h_zero=5, p=4) => parent=1*256 + child=1*64 = 320
+        # Group 1: d_id=1 => dev=0x20_0000_0000 + 128 + 512; h_id=2 (h_zero=1, p=1) => parent=1*256 = 256
+        exp_dev = [0x10_0000_0000 + 16 + dev_stride, 0x20_0000_0000 + 128 + 512]
+        exp_host = [0x30_0000_0000 + 320, 0x30_0000_0000 + 256]
+        if direction == "d2h":
+            assert c["dst_addrs"].tolist() == exp_host
+            assert c["src_addrs"].tolist() == exp_dev
+        else:
+            assert c["dst_addrs"].tolist() == exp_dev
+            assert c["src_addrs"].tolist() == exp_host
+        assert c["sizes"].tolist() == [64, 200]
+
+    # Out-of-bounds device buffer raises IndexError.
+    small_dev = (_FakeDevBuf(0x10_0000_0000, 1024), dev_bufs[1])
+    with pytest.raises(IndexError, match="outside its device buffer"):
+        module._transfer_dma_npu_vectorized(
+            "d2h",
+            small_dev,
+            host_buf,
+            geometry,
+            workspace,
+            stream=None,
+            num_blocks=num_blocks,
+            geometry_offset=0,
+            num_geometry_rows=3,
+        )

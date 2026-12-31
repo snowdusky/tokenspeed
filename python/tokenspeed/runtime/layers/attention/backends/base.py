@@ -1060,6 +1060,11 @@ class AttentionBackend(CachePoolBinding, ABC):
         """Arm model-specific hydration after a remote cache transfer succeeds."""
         del slot_index
 
+    @property
+    def withholds_layerwise_tail_for_draft(self) -> bool:
+        """Whether this backend withholds its final layer's PD producer step for the drafter."""
+        return False
+
     def register_step_counter(self, step_counter: StepCounter) -> None:
         self.step_counter = step_counter
 

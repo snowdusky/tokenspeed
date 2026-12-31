@@ -749,11 +749,20 @@ class HostCacheExecutor:
             if self._load_staging is not None
             else {}
         )
+        # Pinned write-through D2H copies on NPU use pure SDMA instead of
+        # AI-Core staged_dma so writebacks never occupy compute cores or force
+        # the next forward to fence write_stream.
+        self._pinned_write_backend = (
+            "dma" if device.type == "npu" else self.transfer_backend
+        )
+        pinned_write_lane_kwargs = (
+            {} if self._pinned_write_backend == "dma" else write_lane_kwargs
+        )
         self._ordered_write_lane = HostTransferLane(
             self._memory_saver_adapter, **write_lane_kwargs
         )
         self._pinned_write_lane = HostTransferLane(
-            self._memory_saver_adapter, **write_lane_kwargs
+            self._memory_saver_adapter, **pinned_write_lane_kwargs
         )
         self._snapshot_write_lane = HostTransferLane(
             self._memory_saver_adapter, **write_lane_kwargs
@@ -797,6 +806,7 @@ class HostCacheExecutor:
         self._unretired_write_event: Any = None
         self._unretired_load_event: Any = None
         self._l2_uses_kernel_transfers: bool = False
+        self._pinned_write_uses_kernel_transfers: bool = False
         self._snapshot_uses_kernel_transfers: bool = False
 
         # Resolve each buffer binding on its eventual copy stream at startup,
@@ -806,16 +816,23 @@ class HostCacheExecutor:
                 True,
                 self.host_storage,
                 (
-                    self._ordered_write_lane.workspace,
-                    self._pinned_write_lane.workspace,
+                    (self._ordered_write_lane.workspace, self.transfer_backend, False),
+                    (
+                        self._pinned_write_lane.workspace,
+                        self._pinned_write_backend,
+                        True,
+                    ),
                 ),
-                (self._restore_l2_lane.workspace, *self._load_workspaces),
+                tuple(
+                    (ws, self.transfer_backend, False)
+                    for ws in (self._restore_l2_lane.workspace, *self._load_workspaces)
+                ),
             ),
             (
                 False,
                 self.snapshot_storage,
-                (self._snapshot_write_lane.workspace,),
-                (self._restore_pool_lane.workspace,),
+                ((self._snapshot_write_lane.workspace, self.transfer_backend, False),),
+                ((self._restore_pool_lane.workspace, self.transfer_backend, False),),
             ),
         ):
             if storage is None:
@@ -828,19 +845,24 @@ class HostCacheExecutor:
                     device_module.stream(stream),
                     self._memory_saver_adapter.named_region("cache_transfer"),
                 ):
-                    for workspace in workspaces:
+                    for workspace, backend, is_pinned_write in workspaces:
                         mode = workspace.prepare_backend(
                             self.layout.buffers,
                             storage.host_buffer,
-                            backend=self.transfer_backend,
+                            backend=backend,
                         )
-                        uses_kernels = self.transfer_backend != "dma" and bool(
+                        uses_kernels = backend != "dma" and bool(
                             mode.uses_device_tables
                         )
                         if is_l2:
                             self._l2_uses_kernel_transfers = (
                                 self._l2_uses_kernel_transfers or uses_kernels
                             )
+                            if is_pinned_write:
+                                self._pinned_write_uses_kernel_transfers = (
+                                    self._pinned_write_uses_kernel_transfers
+                                    or uses_kernels
+                                )
                         else:
                             self._snapshot_uses_kernel_transfers = (
                                 self._snapshot_uses_kernel_transfers or uses_kernels
@@ -1054,7 +1076,7 @@ class HostCacheExecutor:
             # Pinned sources stay valid, so zeroing needs no immediate fence,
             # but any partially enqueued D2H kernel must still be fenced before
             # the next cooperative all-SM forward.
-            if pinned_batch and self._l2_uses_kernel_transfers:
+            if pinned_batch and self._pinned_write_uses_kernel_transfers:
                 tail = device_module.Event()
                 tail.record(self.write_stream)
                 self._unretired_write_event = tail
@@ -1062,7 +1084,7 @@ class HostCacheExecutor:
         if (
             pinned_finish is not None
             and pinned_batch
-            and self._l2_uses_kernel_transfers
+            and self._pinned_write_uses_kernel_transfers
         ):
             self._unretired_write_event = pinned_finish
 
@@ -1716,6 +1738,11 @@ class HostCacheExecutor:
         transfer_timing = self._transfer_timing(
             "write_back", len(op_ids), transfers, ()
         )
+        backend = (
+            self._pinned_write_backend
+            if lane is self._pinned_write_lane
+            else self.transfer_backend
+        )
         finish = lane.start_d2h(
             transfers,
             device_buffers=self.layout.buffers,
@@ -1723,7 +1750,7 @@ class HostCacheExecutor:
             geometry=self._transfer_geometry,
             stream=self.write_stream,
             prerequisite_stream=prerequisite_stream,
-            backend=self.transfer_backend,
+            backend=backend,
         )
         self._completions.push(
             finish,
@@ -1877,27 +1904,30 @@ class HostCacheExecutor:
                     load_events.wait_layer_ready = None
                 flat_layer_index = 0
                 for load_events, consumer_count in active_trackers:
+                    last_event = finish if finish is not None else load_events.start_event
                     for layer_index in range(consumer_count):
                         geometry_offset, num_geometry_rows = layer_slices[
                             flat_layer_index
                         ]
-                        transfer_cache_blocks(
-                            "h2d",
-                            self.layout.buffers,
-                            self.host_storage.host_buffer,
-                            self._transfer_geometry,
-                            workspace,
-                            self.load_stream,
-                            num_blocks=num_blocks,
-                            geometry_offset=geometry_offset,
-                            num_geometry_rows=num_geometry_rows,
-                            backend=self.transfer_backend,
-                            grid_cap=None,
-                            layer_ready_flags=None,
-                        )
-                        finish = device_module.Event()
-                        finish.record(self.load_stream)
-                        load_events.layer_done_events[layer_index] = finish
+                        if num_geometry_rows > 0:
+                            transfer_cache_blocks(
+                                "h2d",
+                                self.layout.buffers,
+                                self.host_storage.host_buffer,
+                                self._transfer_geometry,
+                                workspace,
+                                self.load_stream,
+                                num_blocks=num_blocks,
+                                geometry_offset=geometry_offset,
+                                num_geometry_rows=num_geometry_rows,
+                                backend=self.transfer_backend,
+                                grid_cap=None,
+                                layer_ready_flags=None,
+                            )
+                            last_event = device_module.Event()
+                            last_event.record(self.load_stream)
+                            finish = last_event
+                        load_events.layer_done_events[layer_index] = last_event
                         flat_layer_index += 1
             if finish is None:
                 raise RuntimeError("cache transfer layout has no layer consumers")

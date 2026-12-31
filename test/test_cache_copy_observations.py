@@ -330,6 +330,7 @@ def executor_factory(monkeypatch):
             self._ready_load_acks = []
             self._load_poisoned = False
             self._l2_uses_kernel_transfers = False
+            self._pinned_write_uses_kernel_transfers = False
             self._snapshot_uses_kernel_transfers = False
             self._unretired_load_event = None
             self.load_stream = Stream()
@@ -389,6 +390,7 @@ def executor_factory(monkeypatch):
             self._load_trackers = [(tracker, 2)]
             self._load_workspaces = tuple(Workspace() for _ in tracker.event_sets)
             self.transfer_backend = "direct"
+            self._pinned_write_backend = "direct"
 
     return CPUExecutor, device
 

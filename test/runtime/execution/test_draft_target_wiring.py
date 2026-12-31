@@ -736,6 +736,56 @@ def test_pd_layerwise_finalization_is_decided_per_pipeline_stage(
             executor.register_draft_final_step_counter("counter")
 
 
+def test_single_arena_draft_final_step_counter_requires_tail_withholding():
+    from tokenspeed.runtime.execution.device import _arm_layerwise_streaming
+    from tokenspeed.runtime.execution.model_executor import ModelExecutor
+
+    class _TailWithholdingBackend:
+        withholds_layerwise_tail_for_draft = True
+
+        def __init__(self):
+            self.counter = None
+
+        def register_step_counter(self, step_counter):
+            self.counter = step_counter
+
+    executor = ModelExecutor.__new__(ModelExecutor)
+    executor.dspark_context_producer = None
+    executor.drafter = Eagle.__new__(Eagle)
+    executor.draft_attn_backend = None
+    executor.attn_backend = object()
+    executor._draft_final_step_counter = None
+
+    with pytest.raises(RuntimeError, match="requires a draft backend"):
+        executor.register_draft_final_step_counter("counter")
+
+    executor.attn_backend = _TailWithholdingBackend()
+    executor.register_draft_final_step_counter("counter")
+    assert executor._draft_final_step_counter == "counter"
+
+    # _arm_layerwise_streaming wires both target and draft-final counter when
+    # the target backend withholds the shared tail layer for the drafter.
+    executor._draft_final_step_counter = None
+    executor.device = "cpu"
+    registered = []
+
+    class _FakePeer:
+        mode = "prefill"
+
+        def register_layerwise_step_counter(self, counter, interval):
+            registered.append((counter, interval))
+
+    server_args = SimpleNamespace(disaggregation_layerwise_interval=4)
+    with mock.patch(
+        "tokenspeed.runtime.pd.utils.StepCounter",
+        side_effect=lambda dev, gid: ("step_counter", dev, gid),
+    ):
+        _arm_layerwise_streaming(server_args, executor, _FakePeer(), gpu_id=0)
+    assert executor.attn_backend.counter == ("step_counter", "cpu", 0)
+    assert executor._draft_final_step_counter == ("step_counter", "cpu", 0)
+    assert registered == [(("step_counter", "cpu", 0), 4)]
+
+
 def test_draft_field_writer_prefers_the_context_producer():
     from tokenspeed.runtime.execution.dspark_context import DSparkContextProducer
     from tokenspeed.runtime.execution.model_executor import ModelExecutor

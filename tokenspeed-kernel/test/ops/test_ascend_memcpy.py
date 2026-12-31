@@ -233,3 +233,60 @@ def test_ascend_memcpy_validates_inputs(monkeypatch):
             device_id=-1,
             stream_ptr=0,
         )
+
+
+def test_batch_async_accepts_uint64_numpy_arrays_zero_copy(monkeypatch):
+    import numpy as np
+
+    mod = _load_ascend_memcpy_module()
+    calls = []
+
+    def fake_batch(
+        dsts,
+        dest_maxs,
+        srcs,
+        sizes,
+        num_batches,
+        attrs,
+        attrs_indexes,
+        num_attrs,
+        fail_index,
+        stream,
+    ):
+        del attrs, attrs_indexes, num_attrs, fail_index, stream
+        calls.append(
+            {
+                "dst_ptr": ctypes.cast(dsts, ctypes.c_void_p).value,
+                "src_ptr": ctypes.cast(srcs, ctypes.c_void_p).value,
+                "size_ptr": ctypes.cast(sizes, ctypes.c_void_p).value,
+                "dsts": [dsts[i] for i in range(num_batches)],
+                "dest_maxs": [dest_maxs[i] for i in range(num_batches)],
+                "srcs": [srcs[i] for i in range(num_batches)],
+                "sizes": [sizes[i] for i in range(num_batches)],
+            }
+        )
+        return 0
+
+    monkeypatch.setattr(mod, "_load_ascendcl", lambda: (object(), fake_batch, None))
+
+    total = mod.ACL_MEMCPY_BATCH_MAX_COUNT + 9
+    dsts = np.arange(0x100000, 0x100000 + total * 64, 64, dtype=np.uint64)
+    srcs = np.arange(0x200000, 0x200000 + total * 64, 64, dtype=np.uint64)
+    sizes = np.full(total, 22784, dtype=np.uint64)
+
+    mod.ascend_memcpy_batch_async(
+        dst_addrs=dsts,
+        src_addrs=srcs,
+        sizes=sizes,
+        direction="h2d",
+        device_id=1,
+        stream_ptr=0xCAFE,
+    )
+
+    assert [len(c["sizes"]) for c in calls] == [mod.ACL_MEMCPY_BATCH_MAX_COUNT, 9]
+    assert calls[0]["dst_ptr"] == dsts.ctypes.data
+    assert calls[1]["dst_ptr"] == dsts[mod.ACL_MEMCPY_BATCH_MAX_COUNT:].ctypes.data
+    assert [a for c in calls for a in c["dsts"]] == dsts.tolist()
+    assert [a for c in calls for a in c["srcs"]] == srcs.tolist()
+    assert [s for c in calls for s in c["sizes"]] == sizes.tolist()
+    assert [s for c in calls for s in c["dest_maxs"]] == sizes.tolist()

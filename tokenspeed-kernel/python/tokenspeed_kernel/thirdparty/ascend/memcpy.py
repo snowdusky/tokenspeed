@@ -22,9 +22,16 @@
 
 from __future__ import annotations
 
+from __future__ import annotations
+
 import ctypes
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - numpy is installed in runtime images
+    np = None
 
 ACL_MEMCPY_HOST_TO_DEVICE = 1
 ACL_MEMCPY_DEVICE_TO_HOST = 2
@@ -103,11 +110,21 @@ def _check_acl_error(err, *, op_name: str, detail: str = "") -> None:
         raise RuntimeError(f"{op_name} failed with error code {code}{suffix}")
 
 
+def _is_uint64_c_array(value: object) -> bool:
+    return (
+        np is not None
+        and isinstance(value, np.ndarray)
+        and value.ndim == 1
+        and value.dtype == np.uint64
+        and value.flags.c_contiguous
+    )
+
+
 def ascend_memcpy_batch_async(
     *,
-    dst_addrs: Sequence[int],
-    src_addrs: Sequence[int],
-    sizes: Sequence[int],
+    dst_addrs: Sequence[int] | Any,
+    src_addrs: Sequence[int] | Any,
+    sizes: Sequence[int] | Any,
     direction: Literal["d2h", "h2d"],
     device_id: int,
     stream_ptr: int,
@@ -119,7 +136,8 @@ def ascend_memcpy_batch_async(
     on CANN builds without the batch symbol.
 
     Args:
-        dst_addrs: Destination byte addresses.
+        dst_addrs: Destination byte addresses (Python sequence or contiguous
+            1-D ``np.uint64`` array).
         src_addrs: Source byte addresses.
         sizes: Byte count of each copy pair.
         direction: ``"d2h"`` (Device to Host) or ``"h2d"`` (Host to Device).
@@ -155,18 +173,33 @@ def ascend_memcpy_batch_async(
             _AclrtMemcpyBatchAttr(dstLoc=dst_loc, srcLoc=src_loc)
         )
         attrs_indexes = (ctypes.c_size_t * 1)(0)
+        use_numpy_ptrs = (
+            ctypes.sizeof(ctypes.c_void_p) == 8
+            and ctypes.sizeof(ctypes.c_size_t) == 8
+            and _is_uint64_c_array(dst_addrs)
+            and _is_uint64_c_array(src_addrs)
+            and _is_uint64_c_array(sizes)
+        )
         for start in range(0, count, ACL_MEMCPY_BATCH_MAX_COUNT):
             end = min(start + ACL_MEMCPY_BATCH_MAX_COUNT, count)
             chunk = end - start
-            dst_arr = (ctypes.c_void_p * chunk)(*dst_addrs[start:end])
-            src_arr = (ctypes.c_void_p * chunk)(*src_addrs[start:end])
-            size_arr = (ctypes.c_size_t * chunk)(*sizes[start:end])
+            if use_numpy_ptrs:
+                dst_chunk = dst_addrs[start:end]
+                src_chunk = src_addrs[start:end]
+                size_chunk = sizes[start:end]
+                dst_ptr = dst_chunk.ctypes.data_as(ctypes.POINTER(ctypes.c_void_p))
+                src_ptr = src_chunk.ctypes.data_as(ctypes.POINTER(ctypes.c_void_p))
+                size_ptr = size_chunk.ctypes.data_as(ctypes.POINTER(ctypes.c_size_t))
+            else:
+                dst_ptr = (ctypes.c_void_p * chunk)(*dst_addrs[start:end])
+                src_ptr = (ctypes.c_void_p * chunk)(*src_addrs[start:end])
+                size_ptr = (ctypes.c_size_t * chunk)(*sizes[start:end])
             fail_index = ctypes.c_size_t(_SIZE_MAX)
             err = batch_async(
-                dst_arr,
-                size_arr,
-                src_arr,
-                size_arr,
+                dst_ptr,
+                size_ptr,
+                src_ptr,
+                size_ptr,
                 chunk,
                 attrs,
                 attrs_indexes,

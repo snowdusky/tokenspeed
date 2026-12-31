@@ -342,9 +342,11 @@ class TestGroupAwareWireTest:
         executor._unretired_write_event = None
         executor._unretired_load_event = None
         executor._l2_uses_kernel_transfers = device_rows is not None
+        executor._pinned_write_uses_kernel_transfers = device_rows is not None
         executor._snapshot_uses_kernel_transfers = False
         executor.load_stream = object() if load_stream is None else load_stream
         executor.transfer_backend = backend
+        executor._pinned_write_backend = backend
         executor._memory_saver_adapter = TorchMemorySaverAdapter.create(
             enable=False, device="cpu"
         )
@@ -560,9 +562,11 @@ class TestGroupAwareWireTest:
         )
         executor.host_storage = SimpleNamespace(host_buffer="host")
         executor.transfer_backend = "auto"
+        executor._pinned_write_backend = "auto"
         executor._unretired_write_event = None
         executor._unretired_load_event = None
         executor._l2_uses_kernel_transfers = True
+        executor._pinned_write_uses_kernel_transfers = True
         executor._snapshot_uses_kernel_transfers = False
         executor._completions = lanes_module.CompletionQueue()
         executor.block_owners = _identity_owners()
@@ -952,6 +956,72 @@ class TestGroupAwareWireTest:
         # after the current stream.
         load_events.start_event.record.assert_called_once_with(prerequisite_stream)
         load_events.start_event.wait.assert_called_once_with(executor.load_stream)
+
+    def test_event_load_skips_empty_layer_slices_and_reuses_last_event(self):
+        module, executor, _, _, workspace = self._make_load_executor(
+            consumers=((), ("l1",), (), ("l3",)),
+            layer_slices=((0, 0), (0, 2), (2, 0), (2, 1)),
+            device_rows=None,
+        )
+        workspace.prepare_backend.return_value = SimpleNamespace(
+            uses_device_tables=False, layer_ready=False, backend="dma"
+        )
+        start_event = Mock(name="start_event")
+        ev1, ev2 = Mock(name="ev1"), Mock(name="ev2")
+        events = _LoadEvents(start_event=start_event, layer_done_events=[None] * 4)
+        tracker = Mock()
+        tracker.begin_load.return_value = 0
+        tracker.event_sets = [events]
+        executor._load_trackers = [(tracker, 4)]
+
+        with (
+            patch.object(module, "get_is_capture_mode", return_value=False),
+            patch.object(module.device_module, "stream", return_value=nullcontext()),
+            patch.object(module.device_module, "Event", side_effect=[ev1, ev2]),
+            patch.object(module, "transfer_cache_blocks") as transfer,
+        ):
+            executor._start_loading([9], [(0, 1, 1)], prerequisite_stream=object())
+
+        assert transfer.call_count == 2
+        assert [c.kwargs["geometry_offset"] for c in transfer.call_args_list] == [0, 2]
+        assert [c.kwargs["num_geometry_rows"] for c in transfer.call_args_list] == [2, 1]
+        assert events.layer_done_events == [start_event, ev1, ev1, ev2]
+
+    def test_npu_pinned_write_uses_dma_and_skips_unretired_write_event(self):
+        executor_module = self._executor_module()
+        lanes_module = _lanes_module()
+        executor, _ = self._make_write_executor(executor_module)
+        executor._pinned_write_backend = "dma"
+        executor._pinned_write_uses_kernel_transfers = False
+        executor._pinned_write_lane.workspace.prepare_backend.return_value = SimpleNamespace(
+            uses_device_tables=False
+        )
+        fence_stream = Mock(name="fence_stream")
+
+        class WriteBackOp:
+            def __init__(self):
+                self.op_ids = [11, 12]
+                self.group_ids = [[0], [0]]
+                self.src_pages = [[1], [2]]
+                self.dst_pages = [[5], [6]]
+                self.source_pinned = [True, False]
+                self.content_hashes = [["pinned"], ["ordered"]]
+                self.page_offsets = [[0], [1]]
+
+        with (
+            patch.object(executor_module.Cache, "WriteBackOp", WriteBackOp, create=True),
+            patch.object(lanes_module.device_module, "stream", return_value=nullcontext()),
+            patch.object(lanes_module.device_module, "Event", side_effect=Mock),
+            patch.object(lanes_module, "transfer_cache_blocks") as transfer,
+        ):
+            executor.submit_write_backs(
+                [WriteBackOp()],
+                prerequisite_stream=object(),
+                fence_stream=fence_stream,
+            )
+
+        assert [c.kwargs["backend"] for c in transfer.call_args_list] == ["auto", "dma"]
+        assert executor._unretired_write_event is None
 
     def test_resolved_transport_selects_events_even_with_device_geometry(
         self, subtests

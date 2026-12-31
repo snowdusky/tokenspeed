@@ -287,6 +287,20 @@ class _StagedGroupSlice:
     host_block_bytes: int
 
 
+@dataclass(frozen=True, slots=True)
+class _DmaMergedRow:
+    """Contiguous Device+Host field span coalesced from adjacent geometry rows."""
+
+    group_index: int
+    device_buffer_index: int
+    device_zero: int
+    device_stride: int
+    host_block_bytes: int
+    host_field_offset: int
+    packing: int
+    payload_bytes: int
+
+
 def _merge_host_spans(
     intervals: Sequence[tuple[int, int]],
 ) -> tuple[tuple[int, int], ...]:
@@ -328,6 +342,92 @@ class HostTransferGeometry:
         compare=False,
         hash=False,
     )
+    _dma_merged_cache: dict[tuple[int, int], tuple[_DmaMergedRow, ...]] = field(
+        default_factory=dict,
+        repr=False,
+        compare=False,
+        hash=False,
+    )
+
+    def dma_merged_rows(
+        self, geometry_offset: int, num_geometry_rows: int
+    ) -> tuple[_DmaMergedRow, ...]:
+        """Return cached geometry rows with contiguous Device+Host spans merged."""
+        key = (int(geometry_offset), int(num_geometry_rows))
+        cached = self._dma_merged_cache.get(key)
+        if cached is not None:
+            return cached
+        if num_geometry_rows <= 0:
+            self._dma_merged_cache[key] = ()
+            return ()
+        rows = self.host_rows[
+            geometry_offset : geometry_offset + num_geometry_rows
+        ].tolist()
+        grouped: dict[tuple[int, int, int, int, int], list[tuple[int, int, int]]] = {}
+        for row in rows:
+            group_index = int(row[0])
+            device_buffer_index = int(row[1])
+            device_zero = int(row[2])
+            device_stride = int(row[3])
+            host_block_bytes = int(row[4])
+            host_field_offset = int(row[5])
+            packing = int(row[6])
+            payload_bytes = int(row[7])
+            bucket_key = (
+                group_index,
+                device_buffer_index,
+                device_stride,
+                host_block_bytes,
+                packing,
+            )
+            grouped.setdefault(bucket_key, []).append(
+                (device_zero, host_field_offset, payload_bytes)
+            )
+        merged: list[_DmaMergedRow] = []
+        for (
+            group_index,
+            device_buffer_index,
+            device_stride,
+            host_block_bytes,
+            packing,
+        ), entries in grouped.items():
+            entries.sort()
+            cur_dev, cur_host, cur_pay = entries[0]
+            for dev_zero, host_off, payload in entries[1:]:
+                if (
+                    dev_zero == cur_dev + cur_pay
+                    and host_off == cur_host + cur_pay
+                ):
+                    cur_pay += payload
+                else:
+                    merged.append(
+                        _DmaMergedRow(
+                            group_index=group_index,
+                            device_buffer_index=device_buffer_index,
+                            device_zero=cur_dev,
+                            device_stride=device_stride,
+                            host_block_bytes=host_block_bytes,
+                            host_field_offset=cur_host,
+                            packing=packing,
+                            payload_bytes=cur_pay,
+                        )
+                    )
+                    cur_dev, cur_host, cur_pay = dev_zero, host_off, payload
+            merged.append(
+                _DmaMergedRow(
+                    group_index=group_index,
+                    device_buffer_index=device_buffer_index,
+                    device_zero=cur_dev,
+                    device_stride=device_stride,
+                    host_block_bytes=host_block_bytes,
+                    host_field_offset=cur_host,
+                    packing=packing,
+                    payload_bytes=cur_pay,
+                )
+            )
+        result = tuple(merged)
+        self._dma_merged_cache[key] = result
+        return result
 
     def staged_group_slices(
         self, geometry_offset: int, num_geometry_rows: int
@@ -1288,6 +1388,20 @@ def transfer_cache_blocks(
             layer_ready_flags.fill_(1)
 
     def transfer_dma() -> None:
+        if device_buffers and device_buffers[0].device.type == "npu":
+            _transfer_dma_npu_vectorized(
+                direction,
+                device_buffers,
+                host_buffer,
+                geometry,
+                workspace,
+                stream,
+                num_blocks=num_blocks,
+                geometry_offset=geometry_offset,
+                num_geometry_rows=num_geometry_rows,
+            )
+            _publish_dma_flags()
+            return
         ranges = _make_block_ranges(
             geometry,
             workspace,
@@ -1599,10 +1713,9 @@ def _transfer_staged_dma(
                 )
 
 
-def _validate_ranges(
+def _validate_dma_buffers(
     device_buffers: Sequence[torch.Tensor],
     host_buffer: torch.Tensor,
-    ranges: Sequence[tuple[int, int, int, int]],
 ) -> None:
     if (
         host_buffer.device.type != "cpu"
@@ -1617,6 +1730,119 @@ def _validate_ranges(
     devices = {buffer.device for buffer in device_buffers}
     if len(devices) > 1:
         raise ValueError("device cache buffers must be on one device")
+
+
+def _transfer_dma_npu_vectorized(
+    direction: Literal["d2h", "h2d"],
+    device_buffers: Sequence[torch.Tensor],
+    host_buffer: torch.Tensor,
+    geometry: HostTransferGeometry,
+    workspace: HostTransferWorkspace,
+    stream,
+    *,
+    num_blocks: int,
+    geometry_offset: int,
+    num_geometry_rows: int,
+) -> None:
+    """Enqueue Ascend SDMA transfers using coalesced geometry spans and uint64 arrays."""
+    _validate_dma_buffers(device_buffers, host_buffer)
+    merged_rows = geometry.dma_merged_rows(geometry_offset, num_geometry_rows)
+    if not merged_rows:
+        return
+    block_rows_np = workspace.host_block_rows(num_blocks).numpy()
+    group_offsets = workspace.block_group_offsets_host().tolist()
+    device_bases = tuple(int(buffer.data_ptr()) for buffer in device_buffers)
+    device_byte_sizes = tuple(
+        buffer.numel() * buffer.element_size() for buffer in device_buffers
+    )
+    host_base = int(host_buffer.data_ptr())
+    host_numel = host_buffer.numel()
+    host_lcm_bytes = geometry.host_lcm_block_bytes
+
+    dst_parts: list[np.ndarray] = []
+    src_parts: list[np.ndarray] = []
+    size_parts: list[np.ndarray] = []
+    for row in merged_rows:
+        group_start = int(group_offsets[row.group_index])
+        group_end = int(group_offsets[row.group_index + 1])
+        count = group_end - group_start
+        if count <= 0:
+            continue
+        if not 0 <= row.device_buffer_index < len(device_buffers):
+            raise IndexError(f"unknown device buffer {row.device_buffer_index}")
+        if row.device_zero < 0 or row.host_field_offset < 0 or row.payload_bytes <= 0:
+            raise ValueError(
+                "cache transfer offsets must be non-negative and non-empty"
+            )
+        d_ids = block_rows_np[group_start:group_end, 0]
+        h_ids = block_rows_np[group_start:group_end, 1]
+        dev_offsets = row.device_zero + d_ids * row.device_stride
+        if int(dev_offsets.min()) < 0:
+            raise ValueError(
+                "cache transfer offsets must be non-negative and non-empty"
+            )
+        if int(dev_offsets.max()) + row.payload_bytes > device_byte_sizes[
+            row.device_buffer_index
+        ]:
+            raise IndexError("cache transfer range lies outside its device buffer")
+        h_zero = h_ids - 1
+        host_offsets = (
+            (h_zero // row.packing) * host_lcm_bytes
+            + (h_zero % row.packing) * row.host_block_bytes
+            + row.host_field_offset
+        )
+        if int(host_offsets.min()) < 0:
+            raise ValueError(
+                "cache transfer offsets must be non-negative and non-empty"
+            )
+        if int(host_offsets.max()) + row.payload_bytes > host_numel:
+            raise IndexError("cache transfer range lies outside Host buffer")
+
+        dev_addrs = np.uint64(device_bases[row.device_buffer_index]) + dev_offsets.astype(
+            np.uint64
+        )
+        host_addrs = np.uint64(host_base) + host_offsets.astype(np.uint64)
+        if direction == "d2h":
+            dst_parts.append(host_addrs)
+            src_parts.append(dev_addrs)
+        else:
+            dst_parts.append(dev_addrs)
+            src_parts.append(host_addrs)
+        size_parts.append(np.full(count, row.payload_bytes, dtype=np.uint64))
+
+    if not dst_parts:
+        return
+    if len(dst_parts) == 1:
+        dst_all = np.ascontiguousarray(dst_parts[0], dtype=np.uint64)
+        src_all = np.ascontiguousarray(src_parts[0], dtype=np.uint64)
+        sizes_all = size_parts[0]
+    else:
+        dst_all = np.concatenate(dst_parts)
+        src_all = np.concatenate(src_parts)
+        sizes_all = np.concatenate(size_parts)
+
+    from tokenspeed_kernel.thirdparty.ascend.memcpy import ascend_memcpy_batch_async
+
+    device = device_buffers[0].device
+    device_module = torch.get_device_module(device)
+    with device_module.stream(stream) if stream is not None else nullcontext():
+        device_id, stream_ptr = _ascend_stream_and_device(device, stream)
+        ascend_memcpy_batch_async(
+            dst_addrs=dst_all,
+            src_addrs=src_all,
+            sizes=sizes_all,
+            direction=direction,
+            device_id=device_id,
+            stream_ptr=stream_ptr,
+        )
+
+
+def _validate_ranges(
+    device_buffers: Sequence[torch.Tensor],
+    host_buffer: torch.Tensor,
+    ranges: Sequence[tuple[int, int, int, int]],
+) -> None:
+    _validate_dma_buffers(device_buffers, host_buffer)
     for device_buffer_index, device_offset, host_offset, num_bytes in ranges:
         if not 0 <= device_buffer_index < len(device_buffers):
             raise IndexError(f"unknown device buffer {device_buffer_index}")

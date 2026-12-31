@@ -3780,12 +3780,14 @@ class ModelExecutor:
             raise RuntimeError(
                 "the speculative drafter cannot finalize layerwise CachePD writes"
             )
-        if self.draft_attn_backend is None:
-            raise RuntimeError("draft-final CachePD readiness requires a draft backend")
         if self.draft_attn_backend is self.attn_backend:
             raise RuntimeError(
                 "draft-final CachePD readiness requires distinct target and draft backends"
             )
+        if self.draft_attn_backend is None and not getattr(
+            self.attn_backend, "withholds_layerwise_tail_for_draft", False
+        ):
+            raise RuntimeError("draft-final CachePD readiness requires a draft backend")
         self._draft_final_step_counter = step_counter
 
     def _record_draft_final_cache_step(self, num_extends: int) -> None:
